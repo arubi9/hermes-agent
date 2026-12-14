@@ -15,6 +15,7 @@ import { useLocation } from 'react-router'
 
 import catalogWingRetro from '@/assets/catalog-wing-retro.svg'
 import figmaRobot from '@/assets/figma-rail-robot.svg'
+import { beginSashDrag, endSashDrag } from '@/components/pane-shell/geometry'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { Tip, TipKeybindLabel } from '@/components/ui/tooltip'
@@ -89,6 +90,144 @@ const PANEL_AREAS = new Set(['chat'])
 /** Picking one of these in the rail lands on its top level, even when it is already on screen:
  *  Routines shows its list, not the routine opened last. */
 const RAIL_LANDINGS: Partial<Record<string, () => void>> = { cron: () => selectRoutine(null) }
+
+/** Stable icon components for the core rail destinations. Defining these at module scope keeps
+ *  React element identity stable across drag frames instead of unmounting/remounting every glyph. */
+const CORE_RAIL_ICONS: Record<string, (props: { className?: string }) => ReactNode> = {
+  'comment-discussion': props => <Codicon name="comment-discussion" {...props} />,
+  robot: props => (
+    <span
+      aria-hidden
+      className={cn('portal-rail-robot bg-current', props.className)}
+      style={{ mask: `url("${figmaRobot}") center / contain no-repeat` }}
+    />
+  ),
+  'symbol-misc': props => <Codicon name="symbol-misc" {...props} />,
+  plug: props => <Codicon name="plug" {...props} />,
+  files: props => <Codicon name="files" {...props} />,
+  clock: props => <Codicon name="clock" {...props} />
+}
+
+/** Chrome elements outside <nav> that read --portal-rail-width or its derived tokens. Updating
+ *  only <nav> plus these live targets during an active drag keeps overlays, sheets, status bar,
+ *  and short-viewport handles aligned without mutating :root inline style (which would force
+ *  Blink to restyle thousands of transcript nodes per frame). */
+const RAIL_DRAG_TARGETS =
+  '[data-overlay-surface], [data-narrow-overlay], .portal-status-bar, .portal-panel-reveal, .portal-rail-popover'
+
+const RAIL_DRAG_PROPS = [
+  '--portal-rail-width',
+  '--portal-rail-reserve',
+  '--global-nav-width',
+  '--portal-sheet-panel-max-width',
+  '--portal-rail-popover-offset'
+] as const
+
+function applyRailDragVars(el: HTMLElement, px: string, collapsed: boolean): void {
+  el.style.setProperty('--portal-rail-width', px)
+  el.style.setProperty('--portal-rail-reserve', px)
+  el.style.setProperty('--global-nav-width', `max(${px}, var(--window-native-start, 0px))`)
+  el.style.setProperty(
+    '--portal-sheet-panel-max-width',
+    `calc((100vw - 3.5rem) / var(--browser-ui-scale, 1) - ${px})`
+  )
+  el.style.setProperty(
+    '--portal-rail-popover-offset',
+    collapsed
+      ? `calc((${px} - var(--portal-rail-button)) / 2 + var(--portal-space-tight))`
+      : 'calc(var(--portal-space-compact) + var(--portal-space-tight))'
+  )
+}
+
+function clearRailDragVars(el: HTMLElement): void {
+  for (const prop of RAIL_DRAG_PROPS) {
+    el.style.removeProperty(prop)
+  }
+}
+
+function syncRailDragTargets(
+  nav: HTMLElement | null,
+  px: string,
+  collapsed: boolean,
+  applied: Set<HTMLElement>
+): void {
+  const live = new Set<HTMLElement>(document.querySelectorAll<HTMLElement>(RAIL_DRAG_TARGETS))
+
+  if (nav) {
+    live.add(nav)
+  }
+
+  for (const el of applied) {
+    if (!live.has(el)) {
+      clearRailDragVars(el)
+      applied.delete(el)
+    }
+  }
+
+  for (const el of live) {
+    applyRailDragVars(el, px, collapsed)
+    applied.add(el)
+  }
+}
+
+function clearAppliedRailDragVars(applied: Set<HTMLElement>, nav?: HTMLElement | null): void {
+  if (nav) {
+    clearRailDragVars(nav)
+  }
+
+  for (const el of applied) {
+    clearRailDragVars(el)
+  }
+
+  applied.clear()
+}
+
+function applyDragVarsToSubtree(
+  node: Node,
+  state: { collapsed: boolean; px: string },
+  applied: Set<HTMLElement>
+): void {
+  if (!(node instanceof HTMLElement)) {
+    return
+  }
+
+  if (node.matches(RAIL_DRAG_TARGETS)) {
+    applyRailDragVars(node, state.px, state.collapsed)
+    applied.add(node)
+  }
+
+  for (const descendant of node.querySelectorAll<HTMLElement>(RAIL_DRAG_TARGETS)) {
+    applyRailDragVars(descendant, state.px, state.collapsed)
+    applied.add(descendant)
+  }
+}
+
+function observeLateRailDragTargets(
+  getState: () => { collapsed: boolean; px: string } | null,
+  applied: Set<HTMLElement>
+): () => void {
+  if (typeof MutationObserver === 'undefined' || !document.body) {
+    return () => {}
+  }
+
+  const observer = new MutationObserver(mutations => {
+    const state = getState()
+
+    if (!state) {
+      return
+    }
+
+    for (const mutation of mutations) {
+      for (const node of mutation.addedNodes) {
+        applyDragVarsToSubtree(node, state, applied)
+      }
+    }
+  })
+
+  observer.observe(document.body, { childList: true, subtree: true })
+
+  return () => observer.disconnect()
+}
 interface PanelToggle {
   shown: boolean
   toggle: () => void
@@ -361,6 +500,8 @@ function useGlobalNavResize() {
   const [ariaValueText, setAriaValueText] = useState(() => describeNavWidth(collapsed, effectiveWidth))
   const dragRef = useRef<{ moved: boolean; startX: number; startWidth: number } | null>(null)
   const navRef = useRef<HTMLElement | null>(null)
+  const appliedDragTargetsRef = useRef<Set<HTMLElement>>(new Set())
+  const dragVarStateRef = useRef<{ collapsed: boolean; px: string } | null>(null)
   const cleanupDragRef = useRef<(() => void) | null>(null)
   const crossedCollapseSnap = useRef(false)
   const navId = useId()
@@ -476,17 +617,49 @@ function useGlobalNavResize() {
     }
   }, [cancelTipTimer])
 
-  // Mirror live sidebar width onto :root so workspace frames, overlays, and status bar stay aligned.
+  // Mirror live sidebar width onto :root when settled; while dragging on desktop widths, scope the
+  // per-pixel width and its derived chrome tokens to <nav> and live chrome targets so :root never
+  // triggers a full-tree style recalc across open chat transcripts on every drag frame.
+  useLayoutEffect(() => {
+    if (compact && cleanupDragRef.current) {
+      cleanupDragRef.current()
+      $globalNavDragWidth.set(null)
+    }
+
+    const px = `${effectiveWidth}px`
+
+    if (dragging && !compact) {
+      dragVarStateRef.current = { collapsed, px }
+      syncRailDragTargets(navRef.current, px, collapsed, appliedDragTargetsRef.current)
+
+      return
+    }
+
+    dragVarStateRef.current = null
+    clearAppliedRailDragVars(appliedDragTargetsRef.current, navRef.current)
+    document.documentElement.style.setProperty('--portal-rail-width', px)
+  }, [collapsed, compact, dragging, effectiveWidth])
+
+  useEffect(() => {
+    if (!dragging || compact) {
+      return
+    }
+
+    return observeLateRailDragTargets(() => dragVarStateRef.current, appliedDragTargetsRef.current)
+  }, [compact, dragging])
+
+  useLayoutEffect(() => {
+    document.documentElement.dataset.globalNavCollapsed = collapsed ? 'true' : 'false'
+  }, [collapsed])
+
   useLayoutEffect(() => {
     const root = document.documentElement
-    root.style.setProperty('--portal-rail-width', `${effectiveWidth}px`)
-    root.dataset.globalNavCollapsed = collapsed ? 'true' : 'false'
 
     return () => {
       root.style.removeProperty('--portal-rail-width')
       delete root.dataset.globalNavCollapsed
     }
-  }, [collapsed, effectiveWidth])
+  }, [])
 
   // `[` toggles the global nav sidebar between collapsed (80px) and remembered expanded width (§4).
   // Capture phase runs ahead of chat type-to-focus in use-keybinds.ts so `[` works on Chat too.
@@ -574,6 +747,8 @@ function useGlobalNavResize() {
     }
 
     dragRef.current = { moved: false, startX: event.clientX, startWidth }
+    let sashDragEnded = false
+    beginSashDrag()
     $globalNavDragWidth.set(startWidth)
     updateDragPillY(event.clientY)
     setDragging(true)
@@ -609,9 +784,8 @@ function useGlobalNavResize() {
 
       if (next !== previous) {
         setDirection(next < previous ? 'collapsing' : 'expanding')
+        $globalNavDragWidth.set(next)
       }
-
-      $globalNavDragWidth.set(next)
 
       if (!wasCollapsed && next < GLOBAL_NAV_COLLAPSE_SNAP_PX && !crossedCollapseSnap.current) {
         crossedCollapseSnap.current = true
@@ -622,6 +796,14 @@ function useGlobalNavResize() {
     const detach = () => {
       dragRef.current = null
       cleanupDragRef.current = null
+
+      if (!sashDragEnded) {
+        sashDragEnded = true
+        endSashDrag()
+      }
+
+      dragVarStateRef.current = null
+      clearAppliedRailDragVars(appliedDragTargetsRef.current, nav)
       nav?.style.removeProperty('--nav-drag-pill-y')
       setDragging(false)
       window.removeEventListener('pointermove', onMove)
@@ -904,18 +1086,7 @@ export function SimplifiedGlobalNav({ onNavigate, footer }: SimplifiedGlobalNavP
 
   const coreItem = ({ icon, ...item }: (typeof anchored)[number] | (typeof movable)[number]) => ({
     ...item,
-    // Figma's rail robot (906:19430) fills the glyph box on the other glyphs' pixel grid; the agent
-    // tile's robot is the same drawing at three quarters, so the rail keeps its own asset.
-    icon: (props: { className?: string }) =>
-      icon === 'robot' ? (
-        <span
-          aria-hidden
-          className={cn('portal-rail-robot bg-current', props.className)}
-          style={{ mask: `url("${figmaRobot}") center / contain no-repeat` }}
-        />
-      ) : (
-        <Codicon name={icon} {...props} />
-      )
+    icon: CORE_RAIL_ICONS[icon]
   })
 
   const items = [

@@ -873,6 +873,152 @@ describe('the resize splitter and its one render tree (HADESK-326)', () => {
     expect(nav.style.getPropertyValue('--nav-drag-pill-y')).toBe('')
     fireEvent.pointerUp(window)
   })
+
+  it('scopes derived rail geometry vars to nav and chrome targets during drag, then settles to :root', () => {
+    const doc = window.document
+    doc.documentElement.setAttribute('data-renderer-animations-paused', 'true')
+    const rightOverlay = doc.createElement('div')
+    rightOverlay.setAttribute('data-narrow-overlay', '')
+    rightOverlay.setAttribute('data-narrow-overlay-side', 'right')
+    const statusBar = doc.createElement('div')
+    statusBar.className = 'portal-status-bar'
+    doc.body.append(rightOverlay, statusBar)
+
+    try {
+      mount('/')
+      const nav = screen.getByRole('navigation')
+      const handle = resizeHandle()
+      const settledBefore = doc.documentElement.style.getPropertyValue('--portal-rail-width')
+      expect(settledBefore).toBe('200px')
+
+      fireEvent.pointerDown(handle, { button: 0, clientX: 200, clientY: 200, pointerId: 1 })
+      fireEvent.pointerMove(window, { buttons: 1, clientX: 120, clientY: 200 })
+
+      // :root stays untouched during drag while <nav> (short-viewport handle/pill) and chrome targets update live.
+      expect(doc.documentElement.style.getPropertyValue('--portal-rail-width')).toBe('200px')
+      for (const el of [nav, rightOverlay, statusBar]) {
+        expect(el.style.getPropertyValue('--portal-rail-width')).toBe('120px')
+        expect(el.style.getPropertyValue('--portal-rail-reserve')).toBe('120px')
+        expect(el.style.getPropertyValue('--global-nav-width')).toBe('max(120px, var(--window-native-start, 0px))')
+        expect(el.style.getPropertyValue('--portal-sheet-panel-max-width')).toBe(
+          'calc((100vw - 3.5rem) / var(--browser-ui-scale, 1) - 120px)'
+        )
+      }
+
+      fireEvent.pointerUp(window)
+
+      // Settled collapsed width commits once to :root and every inline drag override is cleared cleanly.
+      expect(doc.documentElement.style.getPropertyValue('--portal-rail-width')).toBe('80px')
+      for (const el of [nav, rightOverlay, statusBar]) {
+        expect(el.style.getPropertyValue('--portal-rail-width')).toBe('')
+        expect(el.style.getPropertyValue('--portal-rail-reserve')).toBe('')
+        expect(el.style.getPropertyValue('--global-nav-width')).toBe('')
+        expect(el.style.getPropertyValue('--portal-sheet-panel-max-width')).toBe('')
+        expect(el.style.getPropertyValue('--portal-rail-popover-offset')).toBe('')
+      }
+    } finally {
+      rightOverlay.remove()
+      statusBar.remove()
+    }
+  })
+
+  it('clears derived rail geometry vars from targets if unmounted mid-drag', () => {
+    const doc = window.document
+    doc.documentElement.setAttribute('data-renderer-animations-paused', 'true')
+    const overlay = doc.createElement('div')
+    overlay.setAttribute('data-overlay-surface', '')
+    doc.body.append(overlay)
+
+    try {
+      mount('/')
+      const handle = resizeHandle()
+      fireEvent.pointerDown(handle, { button: 0, clientX: 200, clientY: 200, pointerId: 1 })
+      fireEvent.pointerMove(window, { buttons: 1, clientX: 150, clientY: 200 })
+      expect(overlay.style.getPropertyValue('--global-nav-width')).toBe('max(150px, var(--window-native-start, 0px))')
+
+      cleanup()
+
+      expect(overlay.style.getPropertyValue('--portal-rail-width')).toBe('')
+      expect(overlay.style.getPropertyValue('--portal-rail-reserve')).toBe('')
+      expect(overlay.style.getPropertyValue('--global-nav-width')).toBe('')
+      expect(overlay.style.getPropertyValue('--portal-sheet-panel-max-width')).toBe('')
+      expect(overlay.style.getPropertyValue('--portal-rail-popover-offset')).toBe('')
+    } finally {
+      overlay.remove()
+    }
+  })
+
+  it('cancels an active drag when entering compact mode and keeps wide targets in sync afterwards', () => {
+    const doc = window.document
+    doc.documentElement.setAttribute('data-renderer-animations-paused', 'true')
+    const leftSheet = doc.createElement('div')
+    leftSheet.setAttribute('data-narrow-overlay', '')
+    leftSheet.setAttribute('data-narrow-overlay-side', 'left')
+    const reveal = doc.createElement('div')
+    reveal.className = 'portal-panel-reveal'
+    doc.body.append(leftSheet, reveal)
+
+    try {
+      mount('/')
+      const nav = screen.getByRole('navigation')
+      const handle = resizeHandle()
+      fireEvent.pointerDown(handle, { button: 0, clientX: 200, clientY: 200, pointerId: 1 })
+      fireEvent.pointerMove(window, { buttons: 1, clientX: 120, clientY: 200 })
+      expect(nav.style.getPropertyValue('--portal-rail-width')).toBe('120px')
+      expect(leftSheet.style.getPropertyValue('--global-nav-width')).toBe(
+        'max(120px, var(--window-native-start, 0px))'
+      )
+
+      // Resizing the window into compact mode ends the drag and clears overrides cleanly.
+      act(() => $widthClass.set('compact'))
+      expect($globalNavDragWidth.get()).toBeNull()
+      expect(nav.style.getPropertyValue('--portal-rail-width')).toBe('')
+      expect(leftSheet.style.getPropertyValue('--global-nav-width')).toBe('')
+
+      // Returning to wide restores settled :root width without reviving the canceled drag.
+      act(() => $widthClass.set('wide'))
+      fireEvent.pointerMove(window, { buttons: 1, clientX: 120, clientY: 200 })
+      expect($globalNavDragWidth.get()).toBeNull()
+      expect(doc.documentElement.style.getPropertyValue('--portal-rail-width')).toBe('200px')
+      expect(nav.style.getPropertyValue('--portal-rail-width')).toBe('')
+      expect(leftSheet.style.getPropertyValue('--global-nav-width')).toBe('')
+      expect(reveal.style.getPropertyValue('--global-nav-width')).toBe('')
+    } finally {
+      act(() => $widthClass.set('wide'))
+      leftSheet.remove()
+      reveal.remove()
+    }
+  })
+
+  it('syncs and cleans up rail geometry vars for chrome targets mounted after pointerdown', async () => {
+    const doc = window.document
+    doc.documentElement.setAttribute('data-renderer-animations-paused', 'true')
+    $globalNavCollapsed.set(true)
+    const latePopover = doc.createElement('div')
+    latePopover.className = 'portal-rail-popover'
+
+    try {
+      mount('/')
+      const handle = resizeHandle()
+      fireEvent.pointerDown(handle, { button: 0, clientX: 80, clientY: 200, pointerId: 1 })
+      fireEvent.pointerMove(window, { buttons: 1, clientX: 120, clientY: 200 })
+
+      // Mount a popover mid-drag with no further pointermove: MutationObserver syncs it immediately.
+      doc.body.append(latePopover)
+      await waitFor(() => {
+        expect(latePopover.style.getPropertyValue('--portal-rail-width')).toBe('120px')
+        expect(latePopover.style.getPropertyValue('--portal-rail-popover-offset')).toBe(
+          'calc((120px - var(--portal-rail-button)) / 2 + var(--portal-space-tight))'
+        )
+      })
+
+      fireEvent.pointerUp(window)
+      expect(latePopover.style.getPropertyValue('--portal-rail-width')).toBe('')
+      expect(latePopover.style.getPropertyValue('--portal-rail-popover-offset')).toBe('')
+    } finally {
+      latePopover.remove()
+    }
+  })
 })
 
 describe('the rail signals a waiting update (HADESK-329)', () => {

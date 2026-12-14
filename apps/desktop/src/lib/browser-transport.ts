@@ -1,11 +1,38 @@
 import { BROWSER_NATIVE_DIAL, buildHermesWebSocketUrl, cloudSignInIpcFacts, normalizeBasePath } from '@hermes/shared'
 
-import { cloudMachinesCopy } from '@/app/settings/cloud-machines-copy'
 import type { HermesApiRequest } from '@/global'
-import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { readWebappSession, webappSignInRequired } from '@/lib/browser-launch-session'
 import { announceCloudSignIn } from '@/lib/cloud-signin-refusal'
 import { type BrowserHostGlobals, hasBrowserHostBootstrap } from '@/lib/platform'
+
+type CloudSignInMessageResolver = (reason: string) => string
+
+// English fallback used only if a CloudSignInRequiredError is constructed before main.tsx wires
+// localized copy. Keeps `entry.ts` -> `boot.ts` -> `browser-transport.ts` free of app/i18n imports.
+const DEFAULT_CLOUD_SIGNIN_MESSAGES = {
+  org_selection_required: 'This sign-in isn’t pinned to one team. Sign in to Nous again and choose a team.',
+  portal_signin_required:
+    'Your Nous sign-in has expired. Sign in again (Providers settings, or `hermes auth add nous`).',
+  scopeRequiredHint:
+    'This sign-in predates Hermes Cloud access. Sign in to Nous again (Providers settings, or `hermes auth add nous`) to open machines from this account.'
+} as const
+
+let cloudSignInMessageResolver: CloudSignInMessageResolver | null = null
+
+/** Wire localized copy from the main app chunk once booted. */
+export function registerCloudSignInMessageResolver(resolver: CloudSignInMessageResolver): void {
+  cloudSignInMessageResolver = resolver
+}
+
+function cloudSignInMessage(reason: string): string {
+  if (cloudSignInMessageResolver) {
+    return cloudSignInMessageResolver(reason)
+  }
+
+  const known = reason === 'org_selection_required' || reason === 'portal_signin_required' ? reason : null
+
+  return known ? DEFAULT_CLOUD_SIGNIN_MESSAGES[known] : DEFAULT_CLOUD_SIGNIN_MESSAGES.scopeRequiredHint
+}
 
 export interface BrowserBootstrap {
   authRequired: boolean
@@ -50,10 +77,7 @@ export class CloudSignInRequiredError extends BrowserApiError {
     body = ''
   ) {
     super(409, body)
-    const copy = cloudMachinesCopy(getRuntimeI18nLocale())
-    // The relay's `reason` (the portal's code) worded on its own; any other reads as scope.
-    const known = reason === 'org_selection_required' || reason === 'portal_signin_required' ? reason : null
-    this.message = known ? copy.errors[known] : copy.scopeRequiredHint
+    this.message = cloudSignInMessage(reason)
     this.name = 'CloudSignInRequiredError'
   }
 }

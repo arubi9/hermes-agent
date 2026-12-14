@@ -34,11 +34,14 @@ import { HashRouter } from 'react-router'
 import App from './app'
 import { scheduleTerminalWorkspacePreload } from './app/right-sidebar/terminal/persistent'
 import { startTerminalFontPrewarm } from './app/right-sidebar/terminal/terminal-font'
+import { cloudMachinesCopy } from './app/settings/cloud-machines-copy'
 import { installTitlebarBandProperty } from './app/shell/use-touch-titlebar'
 import { RootErrorBoundary } from './components/error-boundary'
 import { HapticsProvider } from './components/haptics-provider'
 import { RootTooltipProvider } from './components/ui/tooltip'
 import { ProfileI18nProvider as I18nProvider } from './i18n/profile-provider'
+import { getRuntimeI18nLocale } from './i18n/runtime'
+import { registerCloudSignInMessageResolver } from './lib/browser-transport'
 import { installClipboardShim } from './lib/clipboard'
 import { listenForCloudSignIn } from './lib/cloud-signin'
 import { installImeEscapeGuard } from './lib/ime'
@@ -57,6 +60,13 @@ import { isAuxiliaryWindow } from './store/windows'
 import { ThemeProvider } from './themes/context'
 
 installClipboardShim()
+// Wire localized Cloud sign-in refusal wording now that the main app chunk has loaded.
+registerCloudSignInMessageResolver(reason => {
+  const copy = cloudMachinesCopy(getRuntimeI18nLocale())
+  const known = reason === 'org_selection_required' || reason === 'portal_signin_required' ? reason : null
+
+  return known ? copy.errors[known] : copy.scopeRequiredHint
+})
 // Desktop and the Webapp: a Cloud machine's refused Nous login, met by a request the user made,
 // shows the one sign-in prompt.
 listenForCloudSignIn(refused => void redialAfterNousSignIn(refused))
