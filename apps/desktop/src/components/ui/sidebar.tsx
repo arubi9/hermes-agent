@@ -29,6 +29,7 @@ type SidebarContextProps = {
   setOpenMobile: (open: boolean) => void
   isMobile: boolean
   toggleSidebar: () => void
+  adjustInset: (delta: number) => void
 }
 
 const SidebarContext = React.createContext<SidebarContextProps | null>(null)
@@ -58,6 +59,10 @@ function SidebarProvider({
 }) {
   const isMobile = useIsMobile()
   const [openMobile, setOpenMobile] = React.useState(false)
+  const [insetCount, setInsetCount] = React.useState(0)
+  const adjustInset = React.useCallback((delta: number) => {
+    setInsetCount(current => Math.max(0, current + delta))
+  }, [])
 
   // This is the internal state of the sidebar.
   // We use openProp and setOpenProp for control from outside the component.
@@ -101,16 +106,21 @@ function SidebarProvider({
       isMobile,
       openMobile,
       setOpenMobile,
-      toggleSidebar
+      toggleSidebar,
+      adjustInset
     }),
-    [state, open, setOpen, isMobile, openMobile, setOpenMobile, toggleSidebar]
+    [state, open, setOpen, isMobile, openMobile, setOpenMobile, toggleSidebar, adjustInset]
   )
 
   return (
     <SidebarContext.Provider value={contextValue}>
       <TooltipProvider delayDuration={0}>
+        {/* Never put a descendant `:has([data-variant=inset])` (Tailwind `has-data-[variant=inset]`)
+            on this app-root wrapper: Blink marks the entire window subtree as affected by `:has()`
+            and walks all ancestors on every keystroke, sidebar drag, and streaming token. Track
+            inset sidebars explicitly through context instead. */}
         <div
-          className={cn('group/sidebar-wrapper flex min-h-svh w-full has-data-[variant=inset]:bg-sidebar', className)}
+          className={cn('group/sidebar-wrapper flex min-h-svh w-full', insetCount > 0 && 'bg-sidebar', className)}
           data-slot="sidebar-wrapper"
           style={
             {
@@ -140,8 +150,18 @@ function Sidebar({
   variant?: 'sidebar' | 'floating' | 'inset'
   collapsible?: 'offcanvas' | 'icon' | 'none'
 }) {
-  const { isMobile, state, openMobile, setOpenMobile } = useSidebar()
+  const { isMobile, state, openMobile, setOpenMobile, adjustInset } = useSidebar()
   const { t } = useI18n()
+
+  React.useEffect(() => {
+    if (collapsible === 'none' || isMobile || variant !== 'inset') {
+      return
+    }
+
+    adjustInset(1)
+
+    return () => adjustInset(-1)
+  }, [adjustInset, collapsible, isMobile, variant])
 
   if (collapsible === 'none') {
     return (
