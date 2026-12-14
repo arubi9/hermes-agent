@@ -281,15 +281,43 @@ export function useTranscriptEdgePaging({
     ]
   )
 
+  // Keep volatile paging state/callbacks in a ref so the scroll/wheel listener
+  // and its deferred scrollTop baseline do not tear down and re-seed on every
+  // backfill step or streaming isAtBottom flip.
+  const pagingStateRef = useRef({
+    atLiveBottom,
+    hiddenCount,
+    isHistorical,
+    newerAvailable,
+    olderAvailable,
+    showEarlier,
+    showNewer,
+    tryReturnAtHistoricalEof
+  })
+
+  pagingStateRef.current = {
+    atLiveBottom,
+    hiddenCount,
+    isHistorical,
+    newerAvailable,
+    olderAvailable,
+    showEarlier,
+    showNewer,
+    tryReturnAtHistoricalEof
+  }
+
   // Scroll/wheel at the top edge pages older turns through the same showEarlier
   // path as the button; at the bottom of a historical window, pages newer rows
   // (or re-enters the live tail once newer rows are exhausted) instead of
   // hitting a hard stop. Wheel (and a swipe, for touch) is required because
   // browsers emit no `scroll` once clamped at 0 or max scrollTop.
+  const historicalHiddenCount = isHistorical ? hiddenCount : 0
+
   useEffect(() => {
+    void historicalHiddenCount
     const el = scrollRef.current
 
-    if (!el) {
+    if (!el || !paneVisible) {
       return
     }
 
@@ -316,22 +344,26 @@ export function useTranscriptEdgePaging({
         return
       }
 
+      const state = pagingStateRef.current
+
       if (
         shouldAutoShowEarlier({
-          action: resolveShowEarlierAction(hiddenCount, olderAvailable),
-          isAtBottom: atLiveBottom,
+          action: resolveShowEarlierAction(state.hiddenCount, state.olderAvailable),
+          isAtBottom: state.atLiveBottom,
           loadSettled: loadSettledRef.current,
           restorePending: restoreFromBottomRef.current != null,
           scrollTop: el.scrollTop,
           wheelDeltaY
         })
       ) {
-        showEarlier()
+        state.showEarlier()
       }
     }
 
     const tryShowNewer = (wheelDeltaY?: number) => {
-      if (!isHistorical || el.hasAttribute('data-timeline-jumping')) {
+      const state = pagingStateRef.current
+
+      if (!state.isHistorical || el.hasAttribute('data-timeline-jumping')) {
         return
       }
 
@@ -339,20 +371,20 @@ export function useTranscriptEdgePaging({
 
       if (
         shouldAutoShowNewer({
-          newerAvailable,
+          newerAvailable: state.newerAvailable,
           loadSettled: loadSettledRef.current,
           restorePending: restoreFromBottomRef.current != null,
           remaining,
           wheelDeltaY
         })
       ) {
-        showNewer()
+        state.showNewer()
 
         return
       }
 
       if (wheelDeltaY !== undefined && wheelDeltaY > 0) {
-        tryReturnAtHistoricalEof(remaining)
+        state.tryReturnAtHistoricalEof(remaining)
       }
     }
 
@@ -366,7 +398,7 @@ export function useTranscriptEdgePaging({
         // The paging helpers ignore timeline jumps and unsettled restores.
         if (nextScrollTop <= TOP_EDGE_PX) {
           tryShowEarlier()
-        } else if (isHistorical) {
+        } else if (pagingStateRef.current.isHistorical) {
           tryShowNewer()
         }
 
@@ -433,19 +465,7 @@ export function useTranscriptEdgePaging({
       el.removeEventListener('touchstart', onTouchStart)
       el.removeEventListener('touchmove', onTouchMove)
     }
-  }, [
-    atLiveBottom,
-    hiddenCount,
-    isHistorical,
-    loadSettledRef,
-    newerAvailable,
-    olderAvailable,
-    restoreFromBottomRef,
-    scrollRef,
-    showEarlier,
-    showNewer,
-    tryReturnAtHistoricalEof
-  ])
+  }, [historicalHiddenCount, loadSettledRef, paneVisible, restoreFromBottomRef, scrollRef, sessionKey])
 
   return { showNewer }
 }

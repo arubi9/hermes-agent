@@ -11,8 +11,10 @@ import {
   type PropsWithChildren,
   type ReactNode,
   type RefObject,
+  useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState
@@ -44,6 +46,7 @@ import { FileTypeIcon } from '@/components/ui/file-type-icon'
 import { GlyphSpinner } from '@/components/ui/glyph-spinner'
 import { ToolIcon } from '@/components/ui/tool-icon'
 import { useI18n } from '@/i18n'
+import { retainAncestorAttr } from '@/lib/ancestor-attr'
 import { connectorCalls, mcpTargets } from '@/lib/connector-tools'
 import { PrettyLink, LinkifiedText as SharedLinkifiedText, urlSlugTitleLabel } from '@/lib/external-link'
 import { AlertCircle, CheckCircle2 } from '@/lib/icons'
@@ -725,7 +728,34 @@ function ToolEntry({ part }: ToolEntryProps) {
     </Button>
   ) : undefined
 
-  if (dismissed || hidesUndrawnEdit) {
+  const rowRef = useRef<HTMLDivElement | null>(null)
+  const setRowRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      rowRef.current = node
+      enterRef(node)
+    },
+    [enterRef]
+  )
+
+  const mounted = !dismissed && !hidesUndrawnEdit
+
+  useLayoutEffect(
+    () =>
+      mounted && open
+        ? retainAncestorAttr(rowRef.current?.closest<HTMLElement>('[data-slot="aui_assistant-message-root"]'), 'data-has-tool-open')
+        : undefined,
+    [mounted, open]
+  )
+
+  useLayoutEffect(
+    () =>
+      mounted && isFileEdit && open
+        ? retainAncestorAttr(rowRef.current?.closest<HTMLElement>('[data-slot="aui_assistant-message-root"]'), 'data-has-file-edit')
+        : undefined,
+    [isFileEdit, mounted, open]
+  )
+
+  if (!mounted) {
     return null
   }
 
@@ -740,7 +770,7 @@ function ToolEntry({ part }: ToolEntryProps) {
       data-slot="tool-block"
       data-tool-open={open ? '' : undefined}
       data-tool-row=""
-      ref={enterRef}
+      ref={setRowRef}
     >
       <div className={cn(open && 'border-b border-(--ui-stroke-tertiary) px-2 py-1.5')}>
         <DisclosureRow

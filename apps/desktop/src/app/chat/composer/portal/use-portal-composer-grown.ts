@@ -171,6 +171,14 @@ export function usePortalComposerGrown(editorRef: RefObject<HTMLDivElement | nul
     }
 
     const measureSingleRow = (text: string, fromResize: boolean) => {
+      // Single-row mode with empty draft and an already-latched track width
+      // cannot wrap; avoid forcing layout/getComputedStyle during session switches.
+      if (!fromResize && !text.trim() && singleRowWidthRef.current > 0) {
+        lastText = text
+
+        return
+      }
+
       // Single-row mode: coalesce duplicate MutationObserver + input callbacks for the same edit.
       const currentClientWidth = editor.clientWidth
       const currentScrollHeight = editor.scrollHeight
@@ -226,7 +234,27 @@ export function usePortalComposerGrown(editorRef: RefObject<HTMLDivElement | nul
     }
 
     const onInputOrMutation = () => measure(false)
-    const onResize = () => measure(true)
+    const onResize = (entries: readonly ResizeObserverEntry[]) => {
+      // When single-row empty with a latched track width, ResizeObserver callbacks
+      // whose observed inline width matches the last measured clientWidth cannot
+      // change wrap state or the latched track — skip forcing layout/getComputedStyle.
+      const entry = entries[0]
+      const observedWidth = entry?.borderBoxSize?.[0]?.inlineSize ?? entry?.contentRect?.width
+
+      if (
+        attachmentCount === 0 &&
+        !grownRef.current &&
+        singleRowWidthRef.current > 0 &&
+        lastClientWidth > 0 &&
+        observedWidth !== undefined &&
+        Math.abs(observedWidth - lastClientWidth) < 0.5 &&
+        !(editor.textContent ?? '').trim()
+      ) {
+        return
+      }
+
+      measure(true)
+    }
 
     measure(true)
 

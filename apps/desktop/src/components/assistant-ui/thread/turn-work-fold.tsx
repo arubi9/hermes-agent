@@ -4,6 +4,7 @@ import { createContext, type ReactNode, use } from 'react'
 import { ranOnUserDevice, UserDeviceMark } from '@/components/assistant-ui/tool/user-device-badge'
 import { SCAFFOLD_LABEL_CLASS, ScaffoldRow } from '@/components/chat/scaffold-row'
 import { useI18n } from '@/i18n'
+import { retainAncestorAttr } from '@/lib/ancestor-attr'
 import { isSilentTool, isVisibleWhenWorkFolded } from '@/lib/tool-render-class'
 
 /**
@@ -283,7 +284,14 @@ export function FoldedMessageMark(): ReactNode {
       s.message.content.some(part => part.type === 'tool-call' && isVisibleWhenWorkFolded(part.toolName))
   )
 
-  return whole && !keepsSomething ? <span aria-hidden className="hidden" data-slot="aui_work-folded-message" /> : null
+  return whole && !keepsSomething ? (
+    <span
+      aria-hidden
+      className="hidden"
+      data-slot="aui_work-folded-message"
+      ref={el => retainAncestorAttr(el?.parentElement, 'data-work-folded')}
+    />
+  ) : null
 }
 
 /**

@@ -29,9 +29,11 @@ const VIEWPORT = '[data-slot="aui_thread-viewport"]'
 /** How long a wheel or touch scroll keeps the resting-hidden rail visible. */
 const SCROLL_REVEAL_MS = 900
 
-/** A kept-alive neighbor must never receive this rail's navigation. */
+/** A kept-alive neighbor or sibling pooled primary layer must never receive this rail's navigation. */
 export const ownViewport = (root: HTMLElement | null): HTMLElement | null =>
-  (root?.closest('[data-session-anchor]') ?? document).querySelector<HTMLElement>(VIEWPORT)
+  (root?.closest('[data-slot="thread"], [data-pane-layer], [data-session-anchor]') ?? document).querySelector<HTMLElement>(
+    VIEWPORT
+  )
 
 /** Hidden rails do not subscribe to streaming messages or measure layout. */
 export const ThreadTimeline: FC = () => {

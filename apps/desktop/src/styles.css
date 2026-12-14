@@ -847,11 +847,11 @@
   :where(
     a,
     .underline,
-    [class~='hover:underline'],
-    [class~='focus:underline'],
-    [class~='focus-visible:underline'],
-    [class~='group-hover:underline'],
-    [class~='peer-hover:underline']
+    .hover\:underline,
+    .focus\:underline,
+    .focus-visible\:underline,
+    .group-hover\:underline,
+    .peer-hover\:underline
   ) {
     text-decoration-color: color-mix(in srgb, currentColor 20%, transparent);
     text-underline-offset: 0.25rem;
@@ -1011,30 +1011,10 @@
   font-size: 0.875em;
 }
 
-/* Hover-reveal suppression — the shared, declarative escape hatch.
-   A collapsed pane slides in when the pointer dwells on its thin edge trigger.
-   Controls that sit over that edge gutter would drag the panel in by accident.
-   Mark any such region and, while it's hovered, the matching edge trigger(s) go
-   pointer-transparent. Auto-resets on mouse-out, no JS.
-
-   - data-suppress-pane-reveal       → kills BOTH edges (use for small regions
-                                         like the thread timeline).
-   - data-suppress-pane-reveal-side  → kills only the hovered region's OWN side
-                                         (side read from its [data-pane-side]
-                                         pane ancestor), so the opposite sidebar
-                                         stays summonable while you work a pane. */
-[data-pane-shell]:has([data-suppress-pane-reveal]:hover) [data-pane-reveal-trigger] {
-  pointer-events: none;
-}
-
-[data-pane-shell]:has([data-pane-side='left'] [data-suppress-pane-reveal-side]:hover)
-  [data-pane-side='left']
-  [data-pane-reveal-trigger],
-[data-pane-shell]:has([data-pane-side='right'] [data-suppress-pane-reveal-side]:hover)
-  [data-pane-side='right']
-  [data-pane-reveal-trigger] {
-  pointer-events: none;
-}
+/* Legacy pane-shell edge-reveal rules removed: [data-pane-shell] and
+   [data-pane-reveal-trigger] no longer exist in the layout-tree shell, and
+   keeping global `:has(...:hover)` rules on them still forced Blink to walk
+   the ancestor chain on every streaming DOM mutation. */
 
 /* A pane's self-naming label ("REVIEW" atop the review pane) is redundant
    when its zone header is showing a tab with the same name — hide it there.
@@ -2418,7 +2398,7 @@ body.guest-pointer-lock :is(webview, iframe) {
   color: inherit;
 }
 
-[data-slot='aui_assistant-message-content'] .aui-md [data-streamdown='code-block']:has(.aui-prose-fence) {
+[data-slot='aui_assistant-message-content'] .aui-md [data-streamdown='code-block'][data-prose-fence] {
   margin-block: 0 !important;
 }
 
@@ -2501,7 +2481,7 @@ body.guest-pointer-lock :is(webview, iframe) {
 }
 
 /* A bubble whose every part folded into its turn's "Worked for" line (turn-work-fold.tsx). */
-[data-slot='aui_assistant-message-root']:has(> [data-slot='aui_work-folded-message']) {
+[data-slot='aui_assistant-message-root'][data-work-folded] {
   display: none;
 }
 
@@ -2597,7 +2577,7 @@ body.guest-pointer-lock :is(webview, iframe) {
 
 /* Tool-only continuation bubbles have no independent line while the approval
    activity row represents them. An explicitly opened result remains in place. */
-[data-approval-activity-only]:not(:has([data-tool-open])) {
+[data-approval-activity-only]:not([data-has-tool-open]) {
   display: none;
 }
 
@@ -2667,18 +2647,8 @@ body.guest-pointer-lock :is(webview, iframe) {
    rows and then tighten once it rehydrated into one bubble. A bubble carrying
    an open diff is excluded — it keeps the full gap, same as in-flow. */
 [data-slot='aui_turn-pair']
-  > [data-slot='aui_assistant-message-root']:has(
-    > [data-slot='aui_assistant-message-content']
-      > :is([data-slot='tool-block'], [data-slot='aui_thinking-disclosure'], [data-slot='aui_turn-activity']):last-child
-  ):not(:has([data-file-edit]))
-  + [data-slot='aui_assistant-message-root']:has(
-    > [data-slot='aui_assistant-message-content']
-      > :is(
-        [data-slot='tool-block'],
-        [data-slot='aui_thinking-disclosure'],
-        [data-slot='aui_turn-activity']
-      ):first-child
-  ):not(:has([data-file-edit])) {
+  > [data-slot='aui_assistant-message-root'][data-scaffold-last]:not([data-has-file-edit])
+  + [data-slot='aui_assistant-message-root'][data-scaffold-first]:not([data-has-file-edit]) {
   margin-top: calc(var(--scaffold-block-gap) - var(--conversation-turn-gap));
 }
 
@@ -4255,15 +4225,29 @@ html[data-hermes-desktop-host='browser'] [data-remote-screen-cursor] {
   zoom: calc(1 / var(--browser-ui-scale, 1));
 }
 
-/* Keep-alive hidden panes (see pane-visibility.ts) hide with `visibility:
-   hidden` so the layout box — and with it scroll positions — survives a tab
-   round-trip. But `visibility` is inherited-and-overridable: third-party
-   widget scripts (Twitter's embed injects its rendered card with an inline
-   `visibility: visible`) can paint through the hidden pane over the active
-   view (#79833). Force every descendant to follow the pane's visibility; an
-   author `!important` rule beats the widget's inline non-important style. */
-[data-pane-hidden] * {
-  visibility: inherit !important;
+/* Keep-alive hidden panes (see pane-visibility.ts) stay mounted so their layout
+   box — and with it scroll positions — survives a tab round-trip. Opacity: 0
+   creates a zero-alpha stacking group that no descendant (including third-party
+   widgets with inline `visibility: visible`, #79833) can paint through, while
+   remaining non-inherited so hiding/showing a pane avoids recalculating style
+   across every descendant node. Paired with `inert` on the pane wrapper to
+   exclude the hidden subtree from hit-testing, focus, and accessibility. */
+[data-pane-hidden] {
+  opacity: 0 !important;
+}
+
+/* Skip style, layout, and paint for kept-alive inline panes (chat tabs) while
+   hidden, retaining their cached layout boxes and scroll positions in Chromium
+   so switching back reuses them (~0.3 ms) and hidden tabs cost zero style work
+   while other chats stream. Per CSS Containment Level 2, `content-visibility:
+   hidden` natively excludes descendants from painting, hit-testing, focus, tab
+   order, and the accessibility tree — avoiding inherited `inert`/`aria-hidden`
+   invalidations that otherwise force a full-subtree style recalc on reveal.
+   Hosted and keep-alive panes (Browser webviews / Terminal) omit
+   `data-pane-layer` and stay outside content-visibility. */
+[data-pane-hidden][data-pane-layer] {
+  content-visibility: hidden;
+  z-index: -10 !important;
 }
 
 /* ── Error card (Error System Overhaul · Figma "Error handling", node 222:7762) ──

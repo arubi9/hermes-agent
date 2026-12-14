@@ -1,5 +1,6 @@
 import { type CSSProperties, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
+import { useResizeObserver } from '@/hooks/use-resize-observer'
 import type { Translations } from '@/i18n'
 import type { InterfaceMode } from '@/store/interface-mode'
 import type { SessionDotState } from '@/store/session-dot-state'
@@ -115,10 +116,33 @@ export function useTitleRevealMask() {
     }
   }, [pending])
 
-  // Runs after the label's layout effects (children first), so a transition starting in this commit has
-  // already read the previous commit's width.
-  useLayoutEffect(() => {
-    committedWidthRef.current = titleRef.current?.clientWidth ?? 0
+  // Passive width tracking via the shared ResizeObserver: runs after layout and
+  // before paint without forcing a synchronous reflow on every sidebar row render.
+  // When a label shrinks in a commit, its child layout effect calls
+  // `onTransitionStart` before the new frame's ResizeObserver delivery, so
+  // `committedWidthRef` still holds the pre-shrink width. If ResizeObserver has
+  // never delivered (initial post-paint or jsdom), fall back to reading after
+  // paint in useEffect so committedWidthRef is always populated without reflow.
+  const observedRef = useRef(false)
+
+  const onTitleResize = useCallback((entries: readonly ResizeObserverEntry[]) => {
+    observedRef.current = true
+    const entry = entries[0]
+
+    if (entry) {
+      committedWidthRef.current = entry.contentRect.width
+    } else {
+      committedWidthRef.current = titleRef.current?.clientWidth ?? 0
+    }
+  }, [])
+
+  useResizeObserver(onTitleResize, titleRef)
+
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- post-paint DOM width seed before ResizeObserver delivers (or in jsdom)
+  useEffect(() => {
+    if (!observedRef.current) {
+      committedWidthRef.current = titleRef.current?.clientWidth ?? 0
+    }
   })
 
   useEffect(() => {

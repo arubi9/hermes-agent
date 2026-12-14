@@ -259,9 +259,15 @@ export function useThreadResizePin({
       ) {
         const beforeWrite = el.scrollTop
         el.scrollTop = threadScrollTargetTop(THREAD_SCROLL_BOTTOM, nextResizeMetrics)
+        const pinnedTop = el.scrollTop
 
-        if (el.scrollTop !== beforeWrite) {
-          ownPinnedScrollTop = el.scrollTop
+        if (pinnedTop !== beforeWrite) {
+          ownPinnedScrollTop = pinnedTop
+          // Tell use-stick-to-bottom this scroll event came from our own
+          // bottom-pin so its delayed handleScroll timer skips reading
+          // scrollHeight/clientHeight on the next dirty streaming frame.
+          stickState.ignoreScrollToTop = pinnedTop
+          stickState.lastScrollTop = pinnedTop
         }
       }
 

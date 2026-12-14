@@ -68,6 +68,16 @@ export function useActiveTabVisible(
       return
     }
 
+    const scrollLeft = scroller.scrollLeft
+    const clientWidth = scroller.clientWidth
+    const scrollWidth = scroller.scrollWidth
+
+    // When all tabs fit and the strip is already at 0, tabStripScrollLeft is
+    // guaranteed to return 0 — skip the querySelector + getBoundingClientRect calls.
+    if (scrollWidth <= clientWidth && scrollLeft === 0) {
+      return
+    }
+
     const tab = scroller.querySelector<HTMLElement>(`[data-tree-tab="${CSS.escape(activeId)}"]`)
 
     if (!tab) {
@@ -79,18 +89,18 @@ export function useActiveTabVisible(
     // the wrong origin.
     const view = scroller.getBoundingClientRect()
     const rect = tab.getBoundingClientRect()
-    const tabStart = rect.left - view.left + scroller.scrollLeft
+    const tabStart = rect.left - view.left + scrollLeft
 
     const next = tabStripScrollLeft({
-      clientWidth: scroller.clientWidth,
+      clientWidth,
       last,
-      scrollLeft: scroller.scrollLeft,
-      scrollWidth: scroller.scrollWidth,
+      scrollLeft,
+      scrollWidth,
       tabEnd: tabStart + rect.width,
       tabStart
     })
 
-    if (next !== scroller.scrollLeft) {
+    if (next !== scrollLeft) {
       scroller.scrollLeft = next
     }
   }, [activeId, enabled, last, scrollerRef, tabCount])

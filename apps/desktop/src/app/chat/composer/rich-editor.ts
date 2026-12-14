@@ -83,8 +83,10 @@ function composerCollapsedSelectionContainer(editor: HTMLElement): Node | null {
  *  them left an editor the user had emptied looking occupied. */
 export function markEditorEmptiness(editor: HTMLElement) {
   if (Array.from(editor.childNodes).every(isEmptyTextNode)) {
-    editor.dataset.empty = ''
-  } else {
+    if (!('empty' in editor.dataset)) {
+      editor.dataset.empty = ''
+    }
+  } else if ('empty' in editor.dataset) {
     delete editor.dataset.empty
   }
 }
@@ -234,6 +236,14 @@ export function appendComposerContents(
 }
 
 export function renderComposerContents(target: HTMLElement, text: string, options?: SlashCommandScanOptions) {
+  // Fast path: repainting an already-empty editor with '' needs no DOM
+  // replacement (which would disturb the live selection and force addRange).
+  if (!text && target.firstChild === null) {
+    markEditorEmptiness(target)
+
+    return
+  }
+
   target.replaceChildren()
 
   // Defaults to live editing, where a token ending the text is still being
@@ -649,8 +659,22 @@ export function placeCaretEnd(element: HTMLElement) {
     return
   }
 
-  const range = document.createRange()
   const selection = window.getSelection()
+
+  // Skip removeAllRanges/addRange (which forces synchronous Blink layout) when
+  // the caret is already collapsed at the end of this element.
+  if (
+    selection?.rangeCount === 1 &&
+    selection.isCollapsed &&
+    selection.anchorNode === element &&
+    selection.anchorOffset === element.childNodes.length
+  ) {
+    revealCaret(element)
+
+    return
+  }
+
+  const range = document.createRange()
 
   range.selectNodeContents(element)
   range.collapse(false)
@@ -715,7 +739,7 @@ const pendingReveals = new WeakSet<HTMLElement>()
  *  leave the caret wherever the old scroll position puts it (#79806). Local to
  *  the editor: `scrollIntoView` would also move the transcript. */
 export function revealCaret(editor: HTMLElement) {
-  if (pendingReveals.has(editor)) {
+  if (pendingReveals.has(editor) || (!editor.firstChild && editor.scrollTop === 0)) {
     return
   }
 

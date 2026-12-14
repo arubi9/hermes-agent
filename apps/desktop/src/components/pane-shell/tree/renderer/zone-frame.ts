@@ -45,7 +45,10 @@ export function zoneFrameAttrs({ active, activeId, edges, headerVisible, isEmpty
     // The active pane shows a full page (not a tab-able surface): shell chrome
     // frames it as a page rather than a chat panel.
     'data-zone-page': paneChrome(active).headerVeto || undefined,
-    'data-zone-pane': isEmpty ? undefined : activeId
+    // Normalize per-session tile ids so switching between chat tabs does not
+    // mutate `data-zone-pane` on `[data-tree-group]` and trigger attribute-bucket
+    // style invalidation across the zone's entire subtree.
+    'data-zone-pane': isEmpty ? undefined : activeId.startsWith('session-tile:') ? 'session-tile' : activeId
   }
 }
 

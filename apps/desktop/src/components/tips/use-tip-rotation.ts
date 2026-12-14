@@ -94,18 +94,18 @@ export function useTipRotation(copy: Translations['tips']) {
     }
 
     // Engine updates use the first quiet chat moment, independently of the tutorial clock.
+    // Pass the DOM quiet/anchor check lazily so the 1s poll skips layout & hit-testing
+    // whenever the cached status already proves no update is available.
     const offerUpdate = () => {
-      if (
-        !$localModelsEnabled.get() ||
-        !$tipsEnabled.get() ||
-        $activeTip.get() ||
-        !appIsQuiet(lastTypedAt) ||
-        !resolveTipAnchor(document, ['[data-tour="model-pill"]'])
-      ) {
+      if (!$localModelsEnabled.get() || !$tipsEnabled.get() || $activeTip.get()) {
         return false
       }
 
-      return offerLocalRuntimeUpdateTip(copy, openLocalModels)
+      return offerLocalRuntimeUpdateTip(
+        copy,
+        openLocalModels,
+        () => appIsQuiet(lastTypedAt) && Boolean(resolveTipAnchor(document, ['[data-tour="model-pill"]']))
+      )
     }
 
     const offer = () => {

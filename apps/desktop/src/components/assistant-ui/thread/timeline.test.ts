@@ -35,6 +35,28 @@ describe('ownViewport', () => {
     expect(ownViewport(document.getElementById('timeline-session-tile:b'))?.id).toBe('viewport-session-tile:b')
   })
 
+  it('resolves its own viewport among sibling pooled primary thread layers sharing workspace', () => {
+    window.document.body.innerHTML = `
+      <div data-session-anchor="workspace">
+        <div data-pane-layer="" data-pane-hidden="">
+          <div data-slot="thread">
+            <div data-slot="aui_thread-viewport" id="viewport-layer-0"></div>
+            <div data-slot="thread-timeline" id="timeline-layer-0"></div>
+          </div>
+        </div>
+        <div data-pane-layer="">
+          <div data-slot="thread">
+            <div data-slot="aui_thread-viewport" id="viewport-layer-1"></div>
+            <div data-slot="thread-timeline" id="timeline-layer-1"></div>
+          </div>
+        </div>
+      </div>
+    `
+
+    expect(ownViewport(window.document.getElementById('timeline-layer-1'))?.id).toBe('viewport-layer-1')
+    expect(ownViewport(window.document.getElementById('timeline-layer-0'))?.id).toBe('viewport-layer-0')
+  })
+
   it('falls back to the document when there is no surface around it', () => {
     document.body.innerHTML = '<div data-slot="aui_thread-viewport" id="viewport-lone"></div>'
 

@@ -302,4 +302,26 @@ describe('playTextEffect', () => {
     vi.stubGlobal('CSS', {})
     expect(() => playTextEffect(surface, { x: 115, y: 108 })()).not.toThrow()
   })
+
+  it('mounts ::highlight rules only while a text effect is active and detaches after all effects finish', () => {
+    const styleSelector = 'style[data-hermes-text-effect-highlights]'
+    const surface = mount(PROSE)
+    vi.stubGlobal('matchMedia', () => ({ matches: true }))
+
+    expect(window.document.head.querySelector(styleSelector)).toBeNull()
+
+    const cancelA = playTextEffect(surface, { x: 115, y: 108 })
+    const cancelB = playTextEffect(surface, { x: 115, y: 108 })
+    const mounted = window.document.head.querySelector(styleSelector)
+    expect(mounted).not.toBeNull()
+    expect(mounted?.textContent).toContain('::highlight(hermes-text-effect-scatter)')
+    expect(mounted?.textContent).toContain('::highlight(hermes-text-effect-crest)')
+    expect(mounted?.textContent).toContain('::highlight(hermes-text-effect-wake)')
+
+    cancelA()
+    expect(window.document.head.querySelector(styleSelector)).not.toBeNull()
+
+    cancelB()
+    expect(window.document.head.querySelector(styleSelector)).toBeNull()
+  })
 })

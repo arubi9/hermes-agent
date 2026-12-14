@@ -15,6 +15,7 @@ import { highlightCache, highlightCacheKey } from '@/components/chat/shiki-highl
 import { CopyButton } from '@/components/ui/copy-button'
 import { useSeenOnce } from '@/hooks/use-seen-once'
 import { useI18n } from '@/i18n'
+import { retainAncestorAttr } from '@/lib/ancestor-attr'
 import { hostHas } from '@/lib/host-capabilities'
 import { isLikelyProseCodeBlock } from '@/lib/markdown-code'
 
@@ -234,7 +235,14 @@ export const SyntaxHighlighter: FC<HermesSyntaxHighlighterProps> = ({
   }
 
   if (isLikelyProseCodeBlock(language, content)) {
-    return <div className="aui-prose-fence whitespace-pre-wrap wrap-anywhere text-foreground">{content}</div>
+    return (
+      <div
+        className="aui-prose-fence whitespace-pre-wrap wrap-anywhere text-foreground"
+        ref={el => retainAncestorAttr(el?.closest<HTMLElement>('[data-streamdown="code-block"]'), 'data-prose-fence')}
+      >
+        {content}
+      </div>
+    )
   }
 
   const plain = defer || exceedsHighlightBudget(content)

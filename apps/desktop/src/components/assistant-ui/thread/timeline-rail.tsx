@@ -129,12 +129,54 @@ export function TimelineRail({ activeIndex, entries, loadingId, onJump }: Timeli
   // Pitch the virtualizer's estimates were built with. Starts equal to the first render.
   const measuredPitch = useRef(pitch)
 
+  // Ride ResizeObserver instead of TanStack's default observeElementRect, which
+  // reads offsetWidth/offsetHeight synchronously inside useLayoutEffect on every
+  // mount/reveal and forces a full-document reflow.
+  const observeRailRect = useCallback(
+    (
+      instance: { scrollElement: HTMLDivElement | null },
+      cb: (rect: { height: number; width: number }, sync: boolean) => void
+    ) => {
+      const element = instance.scrollElement
+
+      if (!element) {
+        return
+      }
+
+      if (typeof ResizeObserver === 'undefined') {
+        cb({ height: element.offsetHeight, width: element.offsetWidth }, false)
+
+        return
+      }
+
+      const observer = new ResizeObserver(entries => {
+        const entry = entries[0]
+
+        if (!entry) {
+          return
+        }
+
+        const box = entry.borderBoxSize?.[0]
+        const width = box ? Math.round(box.inlineSize) : Math.round(entry.contentRect.width)
+        const height = box ? Math.round(box.blockSize) : Math.round(entry.contentRect.height)
+
+        cb({ height, width }, false)
+      })
+
+      observer.observe(element)
+
+      return () => observer.disconnect()
+    },
+    []
+  )
+
   const virtualizer = useVirtualizer({
     count: entries.length,
     estimateSize: () => pitch,
     getItemKey: index => entries[index].id,
     getScrollElement: () => root.current,
     initialRect: { height: 300, width: 48 },
+    observeElementRect: observeRailRect,
     overscan: 4
   })
 

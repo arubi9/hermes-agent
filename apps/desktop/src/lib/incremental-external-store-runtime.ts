@@ -16,6 +16,7 @@ import {
 import { useEffect, useMemo, useState } from 'react'
 
 const EMPTY_ARRAY = Object.freeze([])
+const EMPTY_THREAD_LIST_ADAPTER = Object.freeze({})
 
 const shallowEqual = (a: object, b: object): boolean => {
   const aKeys = Object.keys(a)
@@ -33,7 +34,7 @@ const shallowEqual = (a: object, b: object): boolean => {
   return true
 }
 
-const getThreadListAdapter = (store: ExternalStoreAdapter) => store.adapters?.threadList ?? {}
+const getThreadListAdapter = (store: ExternalStoreAdapter) => store.adapters?.threadList ?? EMPTY_THREAD_LIST_ADAPTER
 
 /**
  * Write only the items whose (message, parentId) pair actually moved.
@@ -241,18 +242,27 @@ class IncrementalExternalStoreThreadRuntimeCore extends ExternalStoreThreadRunti
 
 export class IncrementalExternalStoreRuntimeCore extends BaseAssistantRuntimeCore {
   threads: ExternalStoreThreadListRuntimeCore
+  private _lastThreadListAdapter: ReturnType<typeof getThreadListAdapter>
 
   constructor(adapter: ExternalStoreAdapter) {
     super()
 
+    const threadListAdapter = getThreadListAdapter(adapter)
+    this._lastThreadListAdapter = threadListAdapter
     this.threads = new ExternalStoreThreadListRuntimeCore(
-      getThreadListAdapter(adapter),
+      threadListAdapter,
       () => new IncrementalExternalStoreThreadRuntimeCore(this._contextProvider, adapter)
     )
   }
 
   setAdapter(adapter: ExternalStoreAdapter): void {
-    this.threads.__internal_setAdapter(getThreadListAdapter(adapter))
+    const threadListAdapter = getThreadListAdapter(adapter)
+
+    if (threadListAdapter !== this._lastThreadListAdapter) {
+      this._lastThreadListAdapter = threadListAdapter
+      this.threads.__internal_setAdapter(threadListAdapter)
+    }
+
     this.threads.getMainThreadRuntimeCore().__internal_setAdapter(adapter)
   }
 }

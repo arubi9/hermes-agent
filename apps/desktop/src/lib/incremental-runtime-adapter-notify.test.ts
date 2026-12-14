@@ -84,6 +84,22 @@ describe('IncrementalExternalStoreThreadRuntimeCore adapter swap notifications',
     expect(notifications).toBe(0)
   })
 
+  it('does NOT notify thread-list subscribers when an unchanged adapter omits adapters.threadList', () => {
+    const repo = repositoryOf([message('a', 'one'), message('b', 'two')])
+    const core = new IncrementalExternalStoreRuntimeCore(adapterWith(repo))
+
+    let listNotifications = 0
+    core.threads.subscribe(() => {
+      listNotifications += 1
+    })
+
+    for (let render = 0; render < 5; render += 1) {
+      core.setAdapter(adapterWith(repo))
+    }
+
+    expect(listNotifications).toBe(0)
+  })
+
   it('still notifies when the message repository actually changes', () => {
     const repo = repositoryOf([message('a', 'one')])
     const core = new IncrementalExternalStoreRuntimeCore(adapterWith(repo))

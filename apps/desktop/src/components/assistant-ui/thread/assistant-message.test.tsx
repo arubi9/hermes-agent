@@ -14,6 +14,7 @@ import { en } from '@/i18n/en'
 import type { ErrorCardCopy } from '@/i18n/types'
 import { $touchPointer } from '@/lib/touch-interaction'
 import { $displayTimestamps } from '@/store/display-timestamps'
+import { $showReasoning } from '@/store/reasoning-disclosure'
 import { $activeSessionId } from '@/store/session'
 import { type SessionTileDelegate, setSessionTileDelegate } from '@/store/session-states'
 import { $settingsScopeOverride, $settingsScopeProfile } from '@/store/settings-scope'
@@ -930,5 +931,42 @@ describe('message timeline timestamps', () => {
     )
 
     expect(stamps.filter(stamp => stamp === formatTimelineRange(startedAt, completedAt))).toHaveLength(1)
+  })
+})
+
+describe('ScaffoldBoundaryObserver', () => {
+  it('clears and restores data-scaffold-last when reasoning visibility toggles without changing message parts', async () => {
+    const prevShowReasoning = $showReasoning.get()
+    $showReasoning.set(true)
+
+    const assistant = {
+      ...assistantMessage(),
+      content: [
+        { text: 'answer', type: 'text' },
+        { text: 'chain of thought', type: 'reasoning' }
+      ]
+    } as unknown as ThreadMessage
+
+    try {
+      const { container } = render(<Harness assistant={assistant} />)
+      await screen.findByText('answer')
+
+      const root = container.querySelector<HTMLElement>('[data-slot="aui_assistant-message-root"]')!
+      expect(root.hasAttribute('data-scaffold-last')).toBe(true)
+
+      act(() => {
+        $showReasoning.set(false)
+      })
+      expect(root.querySelector('[data-slot="aui_thinking-disclosure"]')).toBeNull()
+      expect(root.hasAttribute('data-scaffold-last')).toBe(false)
+
+      act(() => {
+        $showReasoning.set(true)
+      })
+      expect(root.querySelector('[data-slot="aui_thinking-disclosure"]')).not.toBeNull()
+      expect(root.hasAttribute('data-scaffold-last')).toBe(true)
+    } finally {
+      $showReasoning.set(prevShowReasoning)
+    }
   })
 })

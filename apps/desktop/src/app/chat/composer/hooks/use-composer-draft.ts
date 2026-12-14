@@ -249,12 +249,18 @@ export function useComposerDraft({
 
         if (caretOffset !== null) {
           placeCaretAtOffset(editor, Math.min(caretOffset, composerPlainText(editor).length))
-        } else if (visibleRef.current && getActiveComposer('caret') === target && !isElementInHiddenPane(editor)) {
+        } else if (
+          visibleRef.current &&
+          (next !== '' || document.activeElement === editor) &&
+          getActiveComposer('caret') === target &&
+          !isElementInHiddenPane(editor)
+        ) {
           // Selection is document-global: a keep-alive composer in a hidden tab
           // may repaint when its background session updates, but moving its caret
           // here steals the selection from the visible composer without changing
           // document.activeElement. The foreground then still looks focused while
-          // printable keydowns produce no input.
+          // printable keydowns produce no input. Also skip addRange on an empty
+          // unfocused editor (focusing it later already places the caret at 0).
           placeCaretEnd(editor)
         }
       }

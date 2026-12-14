@@ -16,6 +16,7 @@ import { CopyButton } from '@/components/ui/copy-button'
 import { DiffCount } from '@/components/ui/diff-count'
 import type { HermesGitBranch } from '@/global'
 import { useI18n } from '@/i18n'
+import { retainAncestorAttr } from '@/lib/ancestor-attr'
 import { displayPath, pathLeaf } from '@/lib/display-path'
 import { openWorktreeDialog, registerRepoStatusCwd, repoStatusForCwd, repoWorktreesForCwd } from '@/store/coding-status'
 import { notifyError } from '@/store/notifications'
@@ -271,7 +272,10 @@ export const CodingStatusRow = memo(function CodingStatusRow({
             </button>
           }
         >
-          <div className="flex min-w-0 flex-1 items-center gap-1">
+          <div
+            className="flex min-w-0 flex-1 items-center gap-1"
+            ref={el => retainAncestorAttr(el?.closest<HTMLElement>('[data-slot="composer-root"]'), 'data-has-coding-bar')}
+          >
             <CodingRowIdentity branchLabel={branchLabel} onOpen={onOpen} pr={pr} repoPath={resolvedRepoPath} />
             <SessionBranchesChip folderBranch={current} folderPath={resolvedRepoPath} sessionId={sessionId} />
 

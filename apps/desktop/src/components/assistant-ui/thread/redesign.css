@@ -54,10 +54,15 @@
    releases the marker when the settle loop finds a stable height, and each
    holder's own safety timer reveals the transcript even if that release is
    lost, so the mask can never strand content hidden. */
-:root[data-shell='portal'] [data-chat-surface][data-session-switching] [data-slot='aui_thread-viewport']:not(
-    [data-hud-shell] *
-  ) {
-  visibility: hidden;
+:root[data-shell='portal'] [data-chat-surface][data-session-switching] [data-slot='aui_thread-viewport'] {
+  opacity: 0;
+}
+
+:root[data-shell='portal']
+  [data-hud-shell]
+  [data-chat-surface][data-session-switching]
+  [data-slot='aui_thread-viewport'] {
+  opacity: 1;
 }
 
 :root[data-shell='portal']:not(.dark) :is([data-slot='aui_thread-content'], [data-room-transcript]) {
@@ -496,7 +501,7 @@
 }
 
 /* The hover actions under a reply fill the turn gap rather than adding to it. */
-:root[data-shell='portal'] [data-slot='aui_message-group']:has([data-slot='aui_msg-actions']) {
+:root[data-shell='portal'] [data-slot='aui_message-group'][data-has-msg-actions] {
   padding-bottom: 0;
 }
 
@@ -507,7 +512,7 @@
 
 /* ── Branched chat fork boundary marker (Figma 3159:10935) ─────────────── */
 
-:root[data-shell='portal'] [data-slot='aui_message-group']:has(+ [data-slot='branch-fork-marker']) {
+:root[data-shell='portal'] [data-slot='aui_message-group'][data-before-fork-marker] {
   padding-bottom: 0;
 }
 

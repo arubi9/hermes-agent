@@ -10,7 +10,19 @@ import {
   useThreadRuntime
 } from '@assistant-ui/react'
 import { useStore } from '@nanostores/react'
-import { type FC, type ReactNode, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react'
+import {
+  type FC,
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState
+} from 'react'
 import { useInRouterContext, useNavigate } from 'react-router'
 
 import {
@@ -39,7 +51,7 @@ import { useResponseHover } from '@/components/assistant-ui/thread/response-hove
 import { ResponseLoadingIndicator, TurnActivityIndicator } from '@/components/assistant-ui/thread/status'
 import { threadMessageIndex } from '@/components/assistant-ui/thread/thread-message-index'
 import { MessageTimelineTimestamp } from '@/components/assistant-ui/thread/timeline-timestamp'
-import { FoldedMessageMark } from '@/components/assistant-ui/thread/turn-work-fold'
+import { FoldedMessageMark, TurnWorkFoldContext } from '@/components/assistant-ui/thread/turn-work-fold'
 import { useMessageReactions, useTapbackDoubleClick } from '@/components/assistant-ui/thread/use-message-reactions'
 import { AGENT_MESSAGE_RE } from '@/components/assistant-ui/thread/user-message'
 import { isApprovalActivity, isCurrentTurnMessage } from '@/components/assistant-ui/tool/approval-activity'
@@ -55,6 +67,7 @@ import { CopyButton } from '@/components/ui/copy-button'
 import { SquareAlertIcon } from '@/components/ui/square-alert'
 import { useI18n } from '@/i18n'
 import type { Translations } from '@/i18n/types'
+import { retainAncestorAttr } from '@/lib/ancestor-attr'
 import { branchableAt } from '@/lib/chat-messages'
 import {
   ERROR_SETUP_GUIDE_URLS,
@@ -99,11 +112,13 @@ import { startManualProviderOAuth } from '@/store/onboarding'
 import { useReplyAwaitingContinuation } from '@/store/paused-replies'
 import { $activeGatewayProfile, normalizeProfileKey, requestFreshSession } from '@/store/profile'
 import { sessionCommandApprovalPending } from '@/store/prompts'
+import { $showReasoning } from '@/store/reasoning-disclosure'
 import { requestSendDiagnostics } from '@/store/send-diagnostics'
 import { $connection, $currentModel, setModelPickerOpen } from '@/store/session'
 import { sessionTileDelegate } from '@/store/session-states'
 import { setSettingsScope } from '@/store/settings-scope'
 import { notifyThreadEditOpen } from '@/store/thread-scroll'
+import { $showToolActivity } from '@/store/tool-activity'
 import { $voicePlayback } from '@/store/voice-playback'
 
 // Stable empty identity for the settled-parts selector — a fresh [] per render
@@ -323,6 +338,7 @@ const AssistantMessageBody: FC<AssistantMessageProps & { collapsedNotice?: null 
   // Double-click the reply to heart it (iMessage). Undefined while reactions
   // are off, so the root carries no listener at all.
   const onDoubleClick = useTapbackDoubleClick(messageId, 'assistant')
+  const contentRef = useRef<HTMLDivElement>(null)
 
   return (
     <MessagePrimitive.Root
@@ -345,6 +361,7 @@ const AssistantMessageBody: FC<AssistantMessageProps & { collapsedNotice?: null 
           <div
             className="wrap-anywhere min-w-0 max-w-full overflow-hidden text-pretty text-[length:var(--conversation-text-font-size)] leading-(--dt-line-height) text-foreground"
             data-slot="aui_assistant-message-content"
+            ref={contentRef}
           >
             {/* Todos render in the composer status stack now, not inline. */}
             {MESSAGE_PARTS}
@@ -355,6 +372,7 @@ const AssistantMessageBody: FC<AssistantMessageProps & { collapsedNotice?: null 
               <ErrorCard onDismiss={onDismissError ? () => onDismissError(messageId) : undefined} />
             </MessagePrimitive.Error>
           </div>
+          <ScaffoldBoundaryObserver contentRef={contentRef} />
           <MessageTimelineTimestamp className="px-(--message-text-indent) pt-0.5" suppressIfDuplicatePart />
           {/* Sealed interims skip the footer so a tool-heavy turn doesn't grow a
               copy bar per paragraph (72dd01c553) — EXCEPT when the interim is the
@@ -382,6 +400,65 @@ const AssistantMessageBody: FC<AssistantMessageProps & { collapsedNotice?: null 
       )}
     </MessagePrimitive.Root>
   )
+}
+
+const SCAFFOLD_BOUNDARY_SLOTS = new Set(['tool-block', 'aui_thinking-disclosure', 'aui_turn-activity'])
+
+function syncScaffoldBoundaries(content: HTMLDivElement | null): void {
+  const root = content?.parentElement
+
+  if (!content || !root) {
+    return
+  }
+
+  const firstSlot = content.firstElementChild?.getAttribute('data-slot') ?? ''
+  const lastSlot = content.lastElementChild?.getAttribute('data-slot') ?? ''
+  root.toggleAttribute('data-scaffold-first', SCAFFOLD_BOUNDARY_SLOTS.has(firstSlot))
+  root.toggleAttribute('data-scaffold-last', SCAFFOLD_BOUNDARY_SLOTS.has(lastSlot))
+}
+
+/**
+ * Leaf observer that mirrors whether the message content begins/ends with a
+ * scaffold block onto the parent `[data-slot="aui_assistant-message-root"]`.
+ * Syncs synchronously on visibility/fold/part commits and observes direct
+ * `childList` changes (ignoring streaming text mutations inside paragraphs) to
+ * replace the four-`:has()` adjacent-bubble rule in styles.css.
+ */
+export const ScaffoldBoundaryObserver: FC<{ contentRef: RefObject<HTMLDivElement | null> }> = ({ contentRef }) => {
+  const showReasoning = useStore($showReasoning)
+  const showToolActivity = useStore($showToolActivity)
+  const workFold = useContext(TurnWorkFoldContext)
+  const boundarySig = useAuiState(s => {
+    const parts = s.message.content
+    const first = parts[0]
+    const last = parts.at(-1)
+    const lastHasText = last?.type === 'text' ? Boolean(last.text.trim()) : false
+
+    return `${parts.length}:${first?.type ?? ''}:${last?.type ?? ''}:${lastHasText}:${s.message.status?.type ?? ''}`
+  })
+
+  useLayoutEffect(() => {
+    void showReasoning
+    void showToolActivity
+    void workFold
+    void boundarySig
+    syncScaffoldBoundaries(contentRef.current)
+  })
+
+  useLayoutEffect(() => {
+    const content = contentRef.current
+
+    if (!content || typeof MutationObserver === 'undefined') {
+      return
+    }
+
+    const observer = new MutationObserver(() => syncScaffoldBoundaries(content))
+    observer.observe(content, { childList: true })
+
+    return () => observer.disconnect()
+  }, [contentRef])
+
+  return null
 }
 
 const StoppedNotice: FC = () => {
@@ -1591,6 +1668,11 @@ const ReadAloudButton: FC<{ action: ReadAloudActionState }> = ({ action }) => {
 const AssistantFooter: FC<MessageActionProps & { durationS?: number }> = ({ durationS, ...props }) => {
   const footerRef = useRef<HTMLDivElement>(null)
   useResponseHover(footerRef)
+
+  useLayoutEffect(
+    () => retainAncestorAttr(footerRef.current?.closest<HTMLElement>('[data-slot="aui_message-group"]'), 'data-has-msg-actions'),
+    []
+  )
 
   return (
     <div

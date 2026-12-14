@@ -135,9 +135,45 @@ const emojibaseAssets = () => ({
   }
 })
 
+// `@tailwindcss/typography` emits `[class~="not-prose"] *` on ~80 rules. In Blink,
+// any `[class~=...]` attribute selector paired with a descendant combinator marks
+// the `class` attribute's invalidation set as whole-subtree-invalid across the whole
+// document, turning any class toggle on an ancestor into a ~29–39 ms full-tree style
+// recalc. Rewriting `[class~=not-prose]` / `[class~=lead]` to `.not-prose` / `.lead`
+// preserves identical CSS matching and (0,1,0) specificity while restoring Blink's
+// targeted class invalidation sets (~0.1–0.2 ms).
+const TYPOGRAPHY_CLASS_ATTR_RE = /\[class~=["']?(not-prose|lead)["']?\]/g
+
+const rewriteTypographyClassAttrs = (css: string): string => css.replace(TYPOGRAPHY_CLASS_ATTR_RE, '.$1')
+
+const normalizeTypographyClassSelectors = () => ({
+  name: 'hermes:normalize-typography-class-selectors',
+  enforce: 'post' as const,
+  transform(code: string, id: string) {
+    if (!id.split('?')[0].endsWith('.css') || !code.includes('[class~=')) {
+      return null
+    }
+
+    const next = rewriteTypographyClassAttrs(code)
+
+    return next === code ? null : { code: next, map: null }
+  },
+  generateBundle(_options: unknown, bundle: Record<string, { type: string; fileName: string; source?: unknown }>) {
+    for (const item of Object.values(bundle)) {
+      if (item.type !== 'asset' || !item.fileName.endsWith('.css') || typeof item.source !== 'string') {
+        continue
+      }
+
+      if (item.source.includes('[class~=')) {
+        item.source = rewriteTypographyClassAttrs(item.source)
+      }
+    }
+  }
+})
+
 export default defineConfig(({ command }) => ({
   base: './',
-  plugins: [react(), cachedCompilerPass(command), tailwindcss(), emojibaseAssets()],
+  plugins: [react(), cachedCompilerPass(command), tailwindcss(), normalizeTypographyClassSelectors(), emojibaseAssets()],
   css: {
     // Pin an explicit (empty) PostCSS config. Tailwind is handled entirely by
     // `@tailwindcss/vite`, so the renderer needs no PostCSS plugins — and

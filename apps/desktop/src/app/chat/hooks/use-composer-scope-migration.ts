@@ -17,14 +17,19 @@ import type { SessionInfo } from '@/types/hermes'
 export function useComposerScopeMigration(
   selectedSessionId: null | string,
   queueSessionKey: null | string,
-  sessions: readonly SessionInfo[]
+  sessionsOrShouldMigrate: boolean | readonly SessionInfo[]
 ): void {
+  const shouldMigrate =
+    typeof sessionsOrShouldMigrate === 'boolean'
+      ? sessionsOrShouldMigrate
+      : shouldMigrateComposerScope(selectedSessionId, queueSessionKey, sessionsOrShouldMigrate)
+
   useEffect(() => {
-    if (!shouldMigrateComposerScope(selectedSessionId, queueSessionKey, sessions)) {
+    if (!shouldMigrate || !selectedSessionId || !queueSessionKey) {
       return
     }
 
     migrateSessionDraft(selectedSessionId, queueSessionKey)
     migrateQueuedPrompts(selectedSessionId, queueSessionKey)
-  }, [queueSessionKey, selectedSessionId, sessions])
+  }, [queueSessionKey, selectedSessionId, shouldMigrate])
 }

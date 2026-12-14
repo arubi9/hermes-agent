@@ -42,14 +42,13 @@ describe('hidden pane painting contract', () => {
   // The pane-level rule from styles.css that keeps a keep-alive hidden pane
   // opaque to painting. Third-party widget scripts (Twitter's embed) render
   // their card with an inline `visibility: visible`, which CSS would otherwise
-  // let paint through the pane's `visibility: hidden` over the active view
-  // (#79833). The rule forces every descendant to follow the pane's
-  // visibility. Extract it from the real stylesheet so this test validates the
-  // shipped rule — if the rule disappears, the contract is broken.
+  // let paint through a `visibility: hidden` pane over the active view
+  // (#79833). Forcing `opacity: 0 !important` on the hidden pane root creates a
+  // zero-alpha group no descendant can escape (even with inline
+  // `visibility: visible` or `opacity: 1`) without a universal `*` descendant
+  // selector that forces full-subtree style recalculation on every tab switch.
   const paneBleedRule = (): string => {
-    // Anchored on the rule's own comment + selector, so reordering adjacent
-    // rules or reformatting unrelated CSS can't break the extraction.
-    const match = cssText.match(/\/\* Keep-alive hidden panes[\s\S]*?\[data-pane-hidden\] \* \{[\s\S]*?\}/)
+    const match = cssText.match(/\/\* Keep-alive hidden panes[\s\S]*?\[data-pane-hidden\] \{[\s\S]*?\}/)
 
     expect(match).not.toBeNull()
 
@@ -68,20 +67,29 @@ describe('hidden pane painting contract', () => {
     style.textContent = paneBleedRule()
     document.head.appendChild(style)
 
-    // What the reporter saw: the widget's rendered card (inline
-    // visibility:visible) nested inside a keep-alive pane (visibility:hidden).
+    // Avoid a universal descendant rule on [data-pane-hidden] that invalidates
+    // every node in a kept-alive tab on switch.
+    expect(cssText).not.toMatch(/\[data-pane-hidden\]\s*\*/)
+
     document.body.innerHTML = `
-      <div data-pane-hidden style="visibility: hidden">
-        <div style="visibility: visible" id="leaky-card">card</div>
+      <div data-pane-hidden id="hidden-pane" style="opacity: 1">
+        <div style="visibility: visible; opacity: 1" id="leaky-card">card</div>
       </div>
     `
 
-    expect(getComputedStyle(document.getElementById('leaky-card')!).visibility).toBe('hidden')
+    expect(getComputedStyle(document.getElementById('hidden-pane')!).opacity).toBe('0')
   })
 
   it('does not affect a visible pane or an inline override outside one', () => {
-    document.body.innerHTML = `<div style="visibility: visible" id="live-card">card</div>`
+    const style = document.createElement('style')
+
+    style.dataset.paneBleedRule = 'true'
+    style.textContent = paneBleedRule()
+    document.head.appendChild(style)
+
+    document.body.innerHTML = `<div style="visibility: visible; opacity: 1" id="live-card">card</div>`
 
     expect(getComputedStyle(document.getElementById('live-card')!).visibility).toBe('visible')
+    expect(getComputedStyle(document.getElementById('live-card')!).opacity).toBe('1')
   })
 })

@@ -39,7 +39,7 @@
   :root[data-shell='portal'] [data-redesigned-composer][data-compact-composer] .coding-status-bar,
   :root[data-shell='portal']
     [data-redesigned-composer][data-compact-composer]
-    > :where(.status-drawer:not(:has([data-slot='composer-status-stack'])))
+    > :where(.status-drawer:not([data-has-status-stack]))
     ~ :where([data-slot='composer-root'])
     [data-slot='status-drawer-toggle'] {
     display: none;
@@ -57,7 +57,7 @@
   .coding-status-bar,
 :root[data-shell='portal']:is([data-viewport-short], [data-virtual-keyboard='open'])
   [data-redesigned-composer][data-compact-composer]
-  > :where(.status-drawer:not(:has([data-slot='composer-status-stack'])))
+  > :where(.status-drawer:not([data-has-status-stack]))
   ~ :where([data-slot='composer-root'])
   [data-slot='status-drawer-toggle'] {
   display: none;

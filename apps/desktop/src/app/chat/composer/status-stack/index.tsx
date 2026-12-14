@@ -16,6 +16,7 @@ import { SharedMetricsConsentStrip, useSharedMetricsStripShown } from '@/compone
 import { Codicon } from '@/components/ui/codicon'
 import { GlyphSpinner } from '@/components/ui/glyph-spinner'
 import { type Translations, useI18n } from '@/i18n'
+import { retainAncestorAttr } from '@/lib/ancestor-attr'
 import { todoTree } from '@/lib/todos'
 import { useSessionSlice, useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
@@ -425,6 +426,7 @@ function StatusTray({ outputs, scrolledUp, sections, sessionId }: StatusTrayProp
           initial={animate ? { height: 0, opacity: 0 } : false}
           key="tray"
           onPointerDownCapture={() => blurComposerInput()}
+          ref={el => retainAncestorAttr(el?.closest<HTMLElement>('.status-drawer'), 'data-has-status-stack')}
         >
           <StatusTrayCard scrolledUp={scrolledUp} sections={sections} />
         </motion.div>

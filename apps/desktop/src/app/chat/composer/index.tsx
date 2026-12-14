@@ -411,6 +411,23 @@ function activeSwitchBusy(busy: boolean, sessionLoading: boolean): boolean {
   return busy && !sessionLoading
 }
 
+function presenceAttr(flag: boolean): '' | undefined {
+  return flag ? '' : undefined
+}
+
+function createComposerSurfaceFocusHandlers(dockRef: React.RefObject<HTMLDivElement | null>) {
+  return {
+    onBlur: (event: React.FocusEvent<HTMLDivElement>) => {
+      if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+        dockRef.current?.removeAttribute('data-composer-surface-focused')
+      }
+    },
+    onFocus: () => {
+      dockRef.current?.setAttribute('data-composer-surface-focused', '')
+    }
+  }
+}
+
 function activePausedReply(replyPaused: boolean, sessionLoading: boolean): boolean {
   return replyPaused && !sessionLoading
 }
@@ -1594,11 +1611,12 @@ export function ChatBar({
             'group/composer-dock z-30 flex flex-col',
             poppedOut ? 'fixed max-w-[calc(100vw-1.5rem)]' : 'absolute bottom-0 left-1/2 max-w-full -translate-x-1/2'
           )}
-          data-compact-composer={compactSheet.enabled && !surfaceMode.portal ? '' : undefined}
-          data-popped-out={poppedOut ? '' : undefined}
-          data-redesigned-composer={redesigned ? '' : undefined}
+          data-compact-composer={presenceAttr(compactSheet.enabled && !surfaceMode.portal)}
+          data-popped-out={presenceAttr(poppedOut)}
+          data-portal-composer-dock={presenceAttr(surfaceMode.portal)}
+          data-redesigned-composer={presenceAttr(redesigned)}
           data-slot="composer-dock"
-          data-thread-scrolled-up={scrolledUp ? '' : undefined}
+          data-thread-scrolled-up={presenceAttr(scrolledUp)}
           // Measured for the thread's bottom clearance: the dock is the box
           // that contains the strips, the status stack, AND the composer, so
           // one measurement covers everything the thread must clear.
@@ -1659,10 +1677,11 @@ export function ChatBar({
               // Ctrl+primary-button drag. pt-4 is the carved-out grab band.
               hudNativeDrag && 'hud-native-drag pt-4 [-webkit-app-region:drag]'
             )}
-            data-drag-active={dragActive ? '' : undefined}
-            data-hud-grabbing={hudGrabbing ? '' : undefined}
-            data-popped-out={poppedOut ? '' : undefined}
-            data-portal-composer={surfaceMode.portal ? '' : undefined}
+            data-drag-active={presenceAttr(dragActive)}
+            data-hud-grabbing={presenceAttr(hudGrabbing)}
+            data-popout-allowed={presenceAttr(popoutAllowed)}
+            data-popped-out={presenceAttr(poppedOut)}
+            data-portal-composer={presenceAttr(surfaceMode.portal)}
             data-slot="composer-root"
             data-status-stack={statusStackVisible && !statusDrawerCollapsed ? '' : undefined}
             data-thread-scrolled-up={scrolledUp ? '' : undefined}
@@ -1753,7 +1772,9 @@ export function ChatBar({
                   COMPOSER_DROP_FADE_CLASS,
                   dragActive && COMPOSER_DROP_ACTIVE_CLASS
                 )}
+                data-composer-edge={presenceAttr(redesigned && !guidedChat)}
                 data-slot="composer-surface"
+                {...createComposerSurfaceFocusHandlers(composerDockRef)}
                 ref={composerSurfaceRef}
               >
                 <ComposerSurfaceBacking guidedChat={guidedChat} />

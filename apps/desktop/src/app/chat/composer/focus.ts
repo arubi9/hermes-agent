@@ -857,7 +857,9 @@ export function focusEditorWithCaret(el: HTMLElement) {
 
   el.focus({ preventScroll: true })
 
-  if (!hadCaret) {
+  // An empty contenteditable already has its caret at offset 0 (the end); skip
+  // selection mutation and the next-frame probe span when there is no draft.
+  if (!hadCaret && el.firstChild !== null) {
     placeCaretEnd(el)
   }
 }

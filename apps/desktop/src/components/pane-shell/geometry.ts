@@ -240,13 +240,62 @@ const CHAT_SIDEBAR_PANE = 'sessions'
  * measured-var idiom (--composer-measured-height), not per-component JS
  * geometry. Call once from the tree root; returns the disposer.
  */
+/** Structural signature of the layout tree's zone geometry, ignoring per-group
+ *  active tab switches that cannot move `--workspace-left` / `--workspace-right`. */
+function workspaceGeometryTreeKey(node: unknown): string {
+  if (!node || typeof node !== 'object') {
+    return ''
+  }
+
+  const record = node as {
+    children?: readonly unknown[]
+    direction?: string
+    id?: string
+    minimized?: boolean
+    panes?: readonly string[]
+    type?: string
+    weights?: readonly number[]
+  }
+
+  if (record.type === 'split') {
+    return `S(${record.direction ?? ''}:${(record.weights ?? []).join(',')}:${(record.children ?? []).map(workspaceGeometryTreeKey).join('|')})`
+  }
+
+  const hasWorkspace = record.panes?.includes('workspace') ? 'W' : ''
+
+  return `G(${record.id ?? ''}:${record.minimized ? '1' : '0'}:${hasWorkspace})`
+}
+
 export function publishWorkspaceGeometry(): () => void {
   const root = document.documentElement
   let el: HTMLElement | null = null
   let lastLeft = NaN
   let lastRight = NaN
+  let lastObservedWidth = NaN
+  let roFrame = 0
+  let lastTreeKey = workspaceGeometryTreeKey($layoutTree.get())
 
-  const ro = new ResizeObserver(() => measure())
+  const ro = new ResizeObserver(entries => {
+    const width = entries[0]?.contentRect.width
+
+    // `--workspace-left` and `--workspace-right` depend only on horizontal
+    // geometry; ignore height-only resizes (e.g. composer growth while typing)
+    // and coalesce width resizes onto rAF so we never force layout mid-frame.
+    if (typeof width === 'number' && Math.abs(width - lastObservedWidth) < 0.5) {
+      return
+    }
+
+    if (typeof width === 'number') {
+      lastObservedWidth = width
+    }
+
+    if (!roFrame) {
+      roFrame = requestAnimationFrame(() => {
+        roFrame = 0
+        measure()
+      })
+    }
+  })
 
   const measure = () => {
     // DEFER during a sash drag (see beginSashDrag above) — republished once on
@@ -255,7 +304,11 @@ export function publishWorkspaceGeometry(): () => void {
       return
     }
 
-    const next = document.querySelector<HTMLElement>('[data-session-anchor="workspace"]')
+    const anchor = document.querySelector<HTMLElement>('[data-session-anchor="workspace"]')
+    // Measure the enclosing zone box when present: the workspace tab itself may
+    // sit inside a `content-visibility: hidden` layer when another tab is active,
+    // and reading its rect would force Blink to lay out the hidden subtree.
+    const next = anchor?.closest<HTMLElement>('[data-tree-group]') ?? anchor
 
     if (next !== el) {
       if (el) {
@@ -263,6 +316,7 @@ export function publishWorkspaceGeometry(): () => void {
       }
 
       el = next
+      lastObservedWidth = NaN
 
       if (el) {
         ro.observe(el)
@@ -315,9 +369,18 @@ export function publishWorkspaceGeometry(): () => void {
   }
 
   // Tree mutations move zones without resizing them (⌘\ flip) — re-measure a
-  // frame later, after the DOM committed. RO covers width changes (sash drags,
-  // side collapses); window resize covers the rest.
-  const unsubTree = $layoutTree.listen(() => requestAnimationFrame(measure))
+  // frame later, after the DOM committed. Ignore active-tab flips inside an
+  // unchanged zone so tab switches never force a layout read.
+  const unsubTree = $layoutTree.listen(nextTree => {
+    const nextKey = workspaceGeometryTreeKey(nextTree)
+
+    if (nextKey === lastTreeKey) {
+      return
+    }
+
+    lastTreeKey = nextKey
+    requestAnimationFrame(measure)
+  })
   const unsubPanes = $paneStates.subscribe(publishSidebarWidth)
   const unsubShell = $portalShell.listen(publishSidebarWidth)
   const unsubZoom = onBrowserZoomSettled(measure)
@@ -337,6 +400,9 @@ export function publishWorkspaceGeometry(): () => void {
     unsubZoom()
     onSashDragEnd = null
     window.removeEventListener('resize', measure)
+    if (roFrame) {
+      cancelAnimationFrame(roFrame)
+    }
     ro.disconnect()
     root.style.removeProperty('--workspace-left')
     root.style.removeProperty('--workspace-right')

@@ -1011,15 +1011,62 @@ function useLeadingShare(
       return
     }
 
-    const measure = () => {
-      const box = container.getBoundingClientRect()
-      const total = horizontal ? box.width : box.height
-      const size = horizontal ? leading.getBoundingClientRect().width : leading.getBoundingClientRect().height
+    let total = 0
+    let size = 0
+
+    const commit = () => {
       setShare(total > 0 ? Math.round((100 * size) / total) : null)
     }
 
-    measure()
-    const observer = new ResizeObserver(measure)
+    const boxExtent = (entry: ResizeObserverEntry) => {
+      const borderBox = Array.isArray(entry.borderBoxSize) ? entry.borderBoxSize[0] : entry.borderBoxSize
+
+      if (borderBox) {
+        return horizontal ? borderBox.inlineSize : borderBox.blockSize
+      }
+
+      return horizontal ? entry.contentRect.width : entry.contentRect.height
+    }
+
+    const measureInitial = () => {
+      const box = container.getBoundingClientRect()
+      total = horizontal ? box.width : box.height
+      const leadingBox = leading.getBoundingClientRect()
+      size = horizontal ? leadingBox.width : leadingBox.height
+      commit()
+    }
+
+    measureInitial()
+
+    // Read observed dimensions directly from ResizeObserver entries instead of
+    // calling getBoundingClientRect() on every tick, avoiding forced layouts
+    // during active streaming and typing.
+    const observer = new ResizeObserver(entries => {
+      if (entries.length === 0) {
+        measureInitial()
+
+        return
+      }
+
+      let changed = false
+
+      for (const entry of entries) {
+        const next = boxExtent(entry)
+
+        if (entry.target === container && next !== total) {
+          total = next
+          changed = true
+        } else if (entry.target === leading && next !== size) {
+          size = next
+          changed = true
+        }
+      }
+
+      if (changed) {
+        commit()
+      }
+    })
+
     observer.observe(container)
     observer.observe(leading)
 

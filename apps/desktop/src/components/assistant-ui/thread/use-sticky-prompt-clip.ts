@@ -37,9 +37,14 @@ function findActivePrompt(visible: ReadonlySet<HTMLElement>, viewportTop: number
     }
 
     const promptRect = prompt.getBoundingClientRect()
+
+    if (promptRect.bottom <= viewportTop) {
+      continue
+    }
+
     const stickyTop = (Number.parseFloat(getComputedStyle(prompt).top) || 0) * scale
 
-    if (promptRect.top > viewportTop + stickyTop + 1 || promptRect.bottom <= viewportTop) {
+    if (promptRect.top > viewportTop + stickyTop + 1) {
       continue
     }
 
@@ -141,6 +146,7 @@ interface StickyPromptClipOptions {
  *  clips and edge it wrote. */
 export function useStickyPromptClip({ contentRef, edgeRef, scrollRef, paneVisible, rows }: StickyPromptClipOptions) {
   const controller = useRef<ReturnType<typeof observeStickyPromptClip> | null>(null)
+  const wasHiddenRef = useRef(false)
   const active = usePromptPinActive() && paneVisible
 
   useLayoutEffect(() => {
@@ -148,18 +154,26 @@ export function useStickyPromptClip({ contentRef, edgeRef, scrollRef, paneVisibl
     const content = contentRef.current
     const previous = controller.current
 
+    if (!paneVisible) {
+      wasHiddenRef.current = true
+    }
+
     if (!active || previous?.viewport !== viewport || previous?.content !== content) {
       previous?.dispose()
       controller.current = null
     }
 
     if (active && viewport && content) {
+      const deferReveal = !controller.current && wasHiddenRef.current
+      wasHiddenRef.current = false
       controller.current ??= observeStickyPromptClip(viewport, content, edgeRef?.current ?? null)
       // Reconcile before paint without tearing down surviving clips when a
       // stream appends a message or the history window changes its rows.
-      controller.current.reconcile()
+      // On a warm hide->reveal transition, let IntersectionObserver / rAF run
+      // the first geometry read after layout instead of forcing sync layout in commit.
+      controller.current.reconcile(deferReveal)
     }
-  }, [contentRef, edgeRef, scrollRef, active, rows])
+  }, [contentRef, edgeRef, scrollRef, active, paneVisible, rows])
 
   useLayoutEffect(
     () => () => {
@@ -175,12 +189,33 @@ function observeStickyPromptClip(viewport: HTMLElement, content: HTMLElement, ed
   const visible = new Set<HTMLElement>()
   const clipped = new Set<HTMLElement>()
   let frame = 0
+  let reconciledOnce = false
+  let needsInitialSeed = false
 
-  const measure = () => {
+  const seedVisible = (viewportRect: DOMRect) => {
+    for (const group of observed) {
+      const rect = group.getBoundingClientRect()
+
+      if (rect.bottom > viewportRect.top && rect.top < viewportRect.bottom) {
+        visible.add(group)
+        sizes.observe(group)
+      } else {
+        visible.delete(group)
+        sizes.unobserve(group)
+      }
+    }
+  }
+
+  const measure = (knownViewportRect?: DOMRect) => {
     frame = 0
     // Boxes are measured in screen pixels; CSS lengths (a prompt's `top`, the clips written below)
     // are not, under the web app's own UI scale. One factor converts between them.
-    const viewportRect = viewport.getBoundingClientRect()
+    const viewportRect = knownViewportRect ?? viewport.getBoundingClientRect()
+
+    if (needsInitialSeed) {
+      needsInitialSeed = false
+      seedVisible(viewportRect)
+    }
     const scale = browserUiScale(viewport, viewportRect)
     const viewportTop = viewportRect.top
     const { activePrompt, atRest, exclusionBottom } = findActivePrompt(visible, viewportTop, scale)
@@ -225,15 +260,17 @@ function observeStickyPromptClip(viewport: HTMLElement, content: HTMLElement, ed
         edge.style.setProperty(EDGE, value)
       }
 
-      edge.setAttribute('data-sticky-prompt-edge', '')
-    } else {
-      edge?.removeAttribute('data-sticky-prompt-edge')
+      if (!edge.hasAttribute('data-sticky-prompt-edge')) {
+        edge.setAttribute('data-sticky-prompt-edge', '')
+      }
+    } else if (edge?.hasAttribute('data-sticky-prompt-edge')) {
+      edge.removeAttribute('data-sticky-prompt-edge')
     }
   }
 
   const schedule = () => {
     if (!frame) {
-      frame = requestAnimationFrame(measure)
+      frame = requestAnimationFrame(() => measure())
     }
   }
 
@@ -241,6 +278,8 @@ function observeStickyPromptClip(viewport: HTMLElement, content: HTMLElement, ed
 
   const intersections = new IntersectionObserver(
     entries => {
+      needsInitialSeed = false
+
       for (const entry of entries) {
         const group = entry.target as HTMLElement
 
@@ -258,9 +297,9 @@ function observeStickyPromptClip(viewport: HTMLElement, content: HTMLElement, ed
     { root: viewport }
   )
 
-  const reconcile = () => {
+  const reconcile = (deferInitial = false) => {
     const groups = new Set(content.querySelectorAll<HTMLElement>(GROUP))
-    const viewportRect = viewport.getBoundingClientRect()
+    let membershipChanged = !reconciledOnce
 
     for (const group of observed) {
       if (!groups.has(group)) {
@@ -268,6 +307,7 @@ function observeStickyPromptClip(viewport: HTMLElement, content: HTMLElement, ed
         sizes.unobserve(group)
         observed.delete(group)
         visible.delete(group)
+        membershipChanged = true
       }
     }
 
@@ -275,23 +315,31 @@ function observeStickyPromptClip(viewport: HTMLElement, content: HTMLElement, ed
       if (!observed.has(group)) {
         intersections.observe(group)
         observed.add(group)
-      }
-
-      // A row commit can rehome a turn before IO delivers. Measure only outer
-      // boxes here; never force layout inside content-visibility's skipped rows.
-      const rect = group.getBoundingClientRect()
-
-      if (rect.bottom > viewportRect.top && rect.top < viewportRect.bottom) {
-        visible.add(group)
-        sizes.observe(group)
-      } else {
-        visible.delete(group)
-        sizes.unobserve(group)
+        membershipChanged = true
       }
     }
 
+    // Streaming updates change `rows` on every token (and append new turns).
+    // Once the initial visibility pass has reconciled (or on a warm pane reveal
+    // where IO + rAF measure immediately after layout), deferring re-measures
+    // to rAF avoids forcing synchronous layout across every group in commit.
+    if (!membershipChanged || reconciledOnce || deferInitial) {
+      if (deferInitial) {
+        reconciledOnce = true
+        needsInitialSeed = true
+      }
+
+      schedule()
+
+      return
+    }
+
+    reconciledOnce = true
+    const viewportRect = viewport.getBoundingClientRect()
+    seedVisible(viewportRect)
+
     cancelAnimationFrame(frame)
-    measure()
+    measure(viewportRect)
   }
 
   sizes.observe(viewport)

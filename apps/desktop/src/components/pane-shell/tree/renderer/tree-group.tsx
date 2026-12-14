@@ -671,6 +671,35 @@ function zoneCollapse(opts: {
   }
 }
 
+function resolveGroupNewTab({
+  activeId,
+  newSessionTabAction,
+  paneFor,
+  shown,
+  t
+}: {
+  activeId: string
+  newSessionTabAction: (() => void) | null
+  paneFor: (id: string) => Parameters<typeof paneChrome>[0]
+  shown: readonly string[]
+  t: ReturnType<typeof useI18n>['t']
+}) {
+  const ownNewTab = (id: string) => {
+    const mint = paneChrome(paneFor(id)).newTab
+
+    return mint ? { label: t.zones.newTab, onSelect: mint } : null
+  }
+
+  return (
+    ownNewTab(activeId) ??
+    (shown.some(isSessionStripPane) && newSessionTabAction
+      ? { label: t.zones.newSessionTab, onSelect: newSessionTabAction }
+      : null) ??
+    shown.map(ownNewTab).find(Boolean) ??
+    null
+  )
+}
+
 export function TreeGroup({
   node,
   parentAxis,
@@ -767,19 +796,7 @@ export function TreeGroup({
   // the chat "+" for any zone holding session tabs, then any other tenant that
   // can mint its own kind — that last rung is what keeps the button from
   // blinking out when you click a file tab sitting beside a Browser.
-  const ownNewTab = (id: string) => {
-    const mint = paneChrome(paneFor(id)).newTab
-
-    return mint ? { label: t.zones.newTab, onSelect: mint } : null
-  }
-
-  const newTab =
-    ownNewTab(activeId) ??
-    (shown.some(isSessionStripPane) && newSessionTabAction
-      ? { label: t.zones.newSessionTab, onSelect: newSessionTabAction }
-      : null) ??
-    shown.map(ownNewTab).find(Boolean) ??
-    null
+  const newTab = resolveGroupNewTab({ activeId, newSessionTabAction, paneFor, shown, t })
 
   useEffect(() => {
     if (activeId) {
@@ -787,10 +804,10 @@ export function TreeGroup({
     }
   }, [activeId, memoryKey])
 
-  // BOUNDED KEEP-ALIVE: the active pane is visible, a small per-zone LRU stays
-  // hot-hidden, and older panes park (unmount). This preserves fast tab
-  // round-trips without letting a long-lived zone pin every transcript it has
-  // ever visited. Stateful resources can opt out of parking (the terminal keeps
+  // BOUNDED KEEP-ALIVE: the active pane is visible, a bounded per-zone LRU
+  // (up to 6 recently used tabs) stays hot-hidden so cycling a normal multi-chat
+  // working set never tears down and remounts full transcripts, and older panes
+  // park (unmount). Stateful resources can opt out of parking (the terminal keeps
   // its PTY alive while hidden). Lazy remains deliberate: restored background
   // tabs have no lifecycle entry and do not mount until first activation.
   const lifecycleRef = useRef(emptyPaneLifecycleState())
@@ -798,6 +815,7 @@ export function TreeGroup({
   if (!node.minimized && !isEmpty) {
     lifecycleRef.current = reconcilePaneLifecycle(lifecycleRef.current, {
       activeId,
+      hotHiddenCap: zoneHotHiddenCap(shown),
       keepAlive: id => Boolean(paneChrome(paneFor(id)).lifecycleKeepAlive),
       paneIds: shown
     })
@@ -1248,17 +1266,11 @@ export function TreeGroup({
             inlinePanes.map(paneId => {
               const pane = paneFor(paneId)
               const isActive = paneId === activeId && !node.minimized
-
               return (
-                <div
-                  aria-hidden={!isActive || undefined}
-                  className={cn(
-                    'absolute inset-0 overflow-auto',
-                    !isActive && 'pointer-events-none invisible opacity-0'
-                  )}
-                  inert={!isActive || undefined}
+                <InlinePaneLayer
+                  isActive={isActive}
+                  isKeepAlive={Boolean(paneChrome(pane).lifecycleKeepAlive)}
                   key={paneId}
-                  {...hiddenPaneProps(!isActive)}
                 >
                   {pane?.render ? (
                     // Visibility flows to the pane so a kept-alive chat surface
@@ -1286,7 +1298,7 @@ export function TreeGroup({
                       </div>
                     )
                   )}
-                </div>
+                </InlinePaneLayer>
               )
             })
           )}
@@ -1308,6 +1320,81 @@ export function TreeGroup({
       {/* FancyZones drop overlay — its own component so the per-frame drop
           hint re-renders only this (tiny) node, not the whole zone. */}
       <ZoneDropOverlay node={node} />
+    </div>
+  )
+}
+
+/**
+ * Layer host for one inline pane inside a zone body.
+ *
+ * Ordinary panes (`!isKeepAlive`, e.g. chat tabs) hide via `data-pane-layer` +
+ * `data-pane-hidden` (`content-visibility: hidden` + `opacity: 0`), which
+ * natively excludes descendants from paint, hit-testing, focus, tab order, and
+ * the accessibility tree while preserving their cached styles and layout boxes
+ * across switches. Keep-alive guests (`isKeepAlive`, e.g. Terminal / Browser)
+ * stay outside `content-visibility` and keep explicit `inert` + `aria-hidden`.
+ */
+const CHAT_ZONE_HOT_HIDDEN_CAP = 6
+
+function zoneHotHiddenCap(shown: readonly string[]): number | undefined {
+  return shown.some(isSessionStripPane) ? CHAT_ZONE_HOT_HIDDEN_CAP : undefined
+}
+
+function InlinePaneLayer({
+  children,
+  isActive,
+  isKeepAlive
+}: {
+  children: ReactNode
+  isActive: boolean
+  isKeepAlive: boolean
+}) {
+  const layerRef = useRef<HTMLDivElement>(null)
+
+  // Defer via microtask so every sibling pane's passive effect (notably the
+  // newly revealed tab's `focusComposerInput`, even when that tab follows this
+  // one in DOM order) moves focus directly without forcing a synchronous
+  // style recalc via `blur()`. Switching to a non-focusing pane still releases
+  // stale focus before the next frame or input event.
+  useEffect(() => {
+    if (isActive) {
+      return
+    }
+
+    let cancelled = false
+
+    queueMicrotask(() => {
+      if (cancelled) {
+        return
+      }
+
+      const layer = layerRef.current
+      const active = layer?.ownerDocument.activeElement
+
+      if (layer && active instanceof HTMLElement && layer.contains(active)) {
+        active.blur()
+      }
+    })
+
+    return () => {
+      cancelled = true
+    }
+  }, [isActive])
+
+  return (
+    <div
+      aria-hidden={(isKeepAlive && !isActive) || undefined}
+      className={
+        isKeepAlive
+          ? cn('absolute inset-0 overflow-auto', isActive ? 'z-0' : '-z-10 opacity-0')
+          : 'absolute inset-0 z-0 overflow-auto'
+      }
+      data-pane-layer={isKeepAlive ? undefined : ''}
+      inert={(isKeepAlive && !isActive) || undefined}
+      ref={layerRef}
+      {...hiddenPaneProps(!isActive)}
+    >
+      {children}
     </div>
   )
 }

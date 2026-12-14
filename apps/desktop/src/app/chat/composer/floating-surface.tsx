@@ -1,11 +1,12 @@
 import { useStore } from '@nanostores/react'
-import { type ReactNode, useLayoutEffect, useRef, useState } from 'react'
+import { type ReactNode, type RefObject, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
 import { hiddenPaneProps, usePaneGroup, usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import type { ChatOverlaySession } from '@/lib/chat-overlay'
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { $composerPopout, $composerPopoutGesturesEnabled } from '@/store/composer-popout'
+import { $focusedStoredSessionId } from '@/store/session-focus'
 import { isSecondaryWindow } from '@/store/windows'
 
 import { ChatOverlaySlot } from '../overlay/slot'
@@ -19,12 +20,38 @@ import { ComposerVisibleContext } from './visibility'
 interface ComposerSurfaceProps {
   children: ReactNode
   overlay?: ChatOverlaySession
+  /** When set, derives `overlay.focused` from `$focusedStoredSessionId` inside a
+   *  leaf overlay wrapper so focus switches do not re-render `ChatView` or
+   *  defeat `AssistantRuntimeProvider`'s memoization. */
+  overlayFocusSessionId?: null | string
   suppressOverlay?: boolean
+}
+
+function FocusedChatOverlaySlot({
+  anchor,
+  focusSessionId,
+  host,
+  overlay
+}: {
+  anchor: RefObject<HTMLDivElement | null>
+  focusSessionId: null | string
+  host: HTMLDivElement
+  overlay: ChatOverlaySession
+}) {
+  const focused = useStoreSelector($focusedStoredSessionId, id => id === focusSessionId)
+  const session = useMemo(() => ({ ...overlay, focused }), [focused, overlay])
+
+  return <ChatOverlaySlot anchor={anchor} host={host} session={session} />
 }
 
 /** Keep each session's editor, drafts and queue alive, but expose only the
  * recipient while floating. Moving a stable portal host avoids editor remounts. */
-export function FloatingComposerSurface({ children, overlay, suppressOverlay }: ComposerSurfaceProps) {
+export function FloatingComposerSurface({
+  children,
+  overlay,
+  overlayFocusSessionId,
+  suppressOverlay
+}: ComposerSurfaceProps) {
   const anchorRef = useRef<HTMLDivElement>(null)
   const id = useComposerSurfaceId()!
   const groupId = usePaneGroup()
@@ -71,9 +98,11 @@ export function FloatingComposerSurface({ children, overlay, suppressOverlay }: 
       delete host.dataset.floatingComposerTarget
     }
 
-    host.style.display = visible ? 'contents' : 'none'
+    const hideDetachedHost = floating && !visible
+
+    host.style.display = hideDetachedHost ? 'none' : 'contents'
     host.toggleAttribute('data-pane-hidden', !visible)
-    host.inert = !visible
+    host.inert = hideDetachedHost
 
     const parent = floating ? document.body : anchorRef.current
 
@@ -87,9 +116,21 @@ export function FloatingComposerSurface({ children, overlay, suppressOverlay }: 
   return (
     <>
       <div className="contents" ref={anchorRef} {...hiddenPaneProps(!visible)} />
-      {visible && !floating && !suppressOverlay && overlay && (
-        <ChatOverlaySlot anchor={anchorRef} host={host} key={overlayKey} session={overlay} />
-      )}
+      {visible &&
+        !floating &&
+        !suppressOverlay &&
+        overlay &&
+        (overlayFocusSessionId !== undefined ? (
+          <FocusedChatOverlaySlot
+            anchor={anchorRef}
+            focusSessionId={overlayFocusSessionId}
+            host={host}
+            key={overlayKey}
+            overlay={overlay}
+          />
+        ) : (
+          <ChatOverlaySlot anchor={anchorRef} host={host} key={overlayKey} session={overlay} />
+        ))}
       {createPortal(<ComposerVisibleContext value={visible}>{children}</ComposerVisibleContext>, host)}
     </>
   )

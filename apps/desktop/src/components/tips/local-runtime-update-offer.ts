@@ -43,13 +43,18 @@ const closeWhenBusy = (): void => {
 queryClient.getQueryCache().subscribe(closeWhenBusy)
 queryClient.getMutationCache().subscribe(closeWhenBusy)
 
-export function offerLocalRuntimeUpdateTip(copy: Translations['tips'], openLocalModels: () => void): boolean {
-  if (
-    !$localModelsEnabled.get() ||
-    !$tipsEnabled.get() ||
-    $connection.get()?.mode !== 'local' ||
-    localRuntimeInstallBusy()
-  ) {
+const isOfferEligible = (): boolean =>
+  $localModelsEnabled.get() &&
+  $tipsEnabled.get() &&
+  $connection.get()?.mode === 'local' &&
+  !localRuntimeInstallBusy()
+
+export function offerLocalRuntimeUpdateTip(
+  copy: Translations['tips'],
+  openLocalModels: () => void,
+  canShow?: () => boolean
+): boolean {
+  if (!isOfferEligible()) {
     return false
   }
 
@@ -60,26 +65,32 @@ export function offerLocalRuntimeUpdateTip(copy: Translations['tips'], openLocal
   }
 
   if (!snapshot) {
-    if (!pending) {
-      pending = true
-      const request = generation
-      void Promise.all([getLocalModelsStatus(), getLocalModelsJobs()])
-        .then(([status, { jobs }]) => {
-          if (request === generation) {
-            snapshot = { status, jobs, readAt: Date.now() }
-          }
-        })
-        .catch(() => {
-          if (request === generation) {
-            snapshot = { status: null, jobs: [], readAt: Date.now() }
-          }
-        })
-        .finally(() => {
-          if (request === generation) {
-            pending = false
-          }
-        })
+    if (pending) {
+      return false
     }
+
+    if (canShow && !canShow()) {
+      return false
+    }
+
+    pending = true
+    const request = generation
+    void Promise.all([getLocalModelsStatus(), getLocalModelsJobs()])
+      .then(([status, { jobs }]) => {
+        if (request === generation) {
+          snapshot = { status, jobs, readAt: Date.now() }
+        }
+      })
+      .catch(() => {
+        if (request === generation) {
+          snapshot = { status: null, jobs: [], readAt: Date.now() }
+        }
+      })
+      .finally(() => {
+        if (request === generation) {
+          pending = false
+        }
+      })
 
     return true
   }
@@ -98,6 +109,10 @@ export function offerLocalRuntimeUpdateTip(copy: Translations['tips'], openLocal
   const tipId = `local-runtime-update:${status.configured_tag}`
 
   if ($retiredTips.get().includes(tipId) || !localTipDue(Date.now(), $tipShownAt.get()[tipId])) {
+    return false
+  }
+
+  if (canShow && !canShow()) {
     return false
   }
 

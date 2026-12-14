@@ -17,7 +17,7 @@
 import { useStore } from '@nanostores/react'
 import { useQueryClient } from '@tanstack/react-query'
 import { atom, computed } from 'nanostores'
-import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 
 import { useGatewayRequest } from '@/app/gateway/hooks/use-gateway-request'
@@ -249,7 +249,7 @@ export function toggleTilePin(storedSessionId: string): void {
   }
 }
 
-function TileChat({
+const TileChat = memo(function TileChat({
   runtimeId,
   storedSessionId,
   view
@@ -262,19 +262,31 @@ function TileChat({
   const queryClient = useQueryClient()
 
   // Owner ladder, same as useSessionTileActions (session-tile-actions.ts:99-103).
-  // Recomputed when the tile store or any owner-bearing session list changes,
-  // NOT on every render: this component re-renders per streamed token, and the
-  // lookup spreads three arrays before scanning them.
-  const tiles = useStore($sessionTiles)
-  const sessionRows = useStore($sessions)
-  const cronRows = useStore($cronSessions)
-  const messagingRows = useStore($messagingSessions)
+  // Keyed as a primitive string inside `computed` so unrelated `$sessions`
+  // pulses (e.g. `last_active` ticks while other chats stream) or sibling tile
+  // opens do not mint a new `ownerRoute` object or re-render `ChatView`.
+  const $ownerRouteKey = useMemo(
+    () =>
+      computed([$sessionTiles, $sessions, $cronSessions, $messagingSessions], (tiles, sessionRows, cronRows, messagingRows) => {
+        const rows = cronRows.length || messagingRows.length ? [...sessionRows, ...cronRows, ...messagingRows] : sessionRows
+        const route = tileOwnerRoute(tiles, rows, storedSessionId)
+
+        return route ? `${route.connectionId}\0${route.profile}\0${route.targetProfile ?? ''}` : ''
+      }),
+    [storedSessionId]
+  )
+
+  const ownerRouteKey = useStore($ownerRouteKey)
 
   const ownerRoute = useMemo(() => {
-    const rows = cronRows.length || messagingRows.length ? [...sessionRows, ...cronRows, ...messagingRows] : sessionRows
+    if (!ownerRouteKey) {
+      return undefined
+    }
 
-    return tileOwnerRoute(tiles, rows, storedSessionId)
-  }, [cronRows, messagingRows, sessionRows, storedSessionId, tiles])
+    const [connectionId, profile, targetProfile] = ownerRouteKey.split('\0')
+
+    return targetProfile ? { connectionId, profile, targetProfile } : { connectionId, profile }
+  }, [ownerRouteKey])
 
   const requestTileGateway = useCallback(
     <T,>(method: string, params?: Record<string, unknown>, timeoutMs?: number, signal?: AbortSignal): Promise<T> =>
@@ -451,7 +463,7 @@ function TileChat({
       </ComposerScopeProvider>
     </SessionViewProvider>
   )
-}
+})
 
 export function SessionTilePane({ storedSessionId }: { storedSessionId: string }) {
   const { t } = useI18n()

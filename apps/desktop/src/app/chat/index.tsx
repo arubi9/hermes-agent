@@ -2,7 +2,7 @@ import { type AppendMessage, AssistantRuntimeProvider, type ThreadMessage } from
 import { useStore } from '@nanostores/react'
 import type { ReadableAtom } from 'nanostores'
 import type * as React from 'react'
-import { memo, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useLocation } from 'react-router'
 
 import type { SubmitTextOptions } from '@/app/session/hooks/use-prompt-actions/utils'
@@ -15,11 +15,12 @@ import { Backdrop } from '@/components/Backdrop'
 import { ChatIdentityChip } from '@/components/chat-identity-chip'
 import { useSetupChatView } from '@/components/onboarding/first-run/assembly'
 import { IntroCopy } from '@/components/onboarding/first-run/intro-copy'
-import { usePaneGroup, usePaneVisible } from '@/components/pane-shell/pane-visibility'
+import { usePaneGroup, usePaneLifecycle, usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { $hoveredTreeGroup, $sessionTileDragging, $sessionTileEdgeHover } from '@/components/pane-shell/tree/store'
 import { PromptOverlays } from '@/components/prompt-overlays'
 import { type HermesGateway, type ResolvedOwner } from '@/hermes'
 import { useI18n } from '@/i18n'
+import { retainAncestorAttr } from '@/lib/ancestor-attr'
 import { type ChatMessage, retireSupersededErrorCards, transcriptTipSession } from '@/lib/chat-messages'
 import { useIncrementalExternalStoreRuntime } from '@/lib/incremental-external-store-runtime'
 import { useStoreSelector } from '@/lib/use-session-slice'
@@ -27,7 +28,7 @@ import { cn } from '@/lib/utils'
 import type { VoiceAside } from '@/lib/voice-aside'
 import { parkQueuedPrompts } from '@/store/composer-queue'
 import { $introSplash } from '@/store/intro-splash'
-import { $activeGatewayProfile, $gatewaySwapTarget, $hydrationSyncProfile } from '@/store/profile'
+import { $activeGatewayProfile, $gatewaySwapTarget, $hydrationSyncProfile, normalizeProfileKey } from '@/store/profile'
 import { $profileSwitchFailure } from '@/store/profile-switch-state'
 import {
   $connection,
@@ -41,10 +42,12 @@ import {
   $sessions,
   getSessionOwnerHint,
   resolveComposerSessionKey,
-  sessionMatchesStoredId
+  sessionMatchesStoredId,
+  shouldMigrateComposerScope
 } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
-import { $sessionStates, sessionTileDelegate } from '@/store/session-states'
+import { $removedSessionIds } from '@/store/session-removal'
+import { $sessionStates, $sessionTiles, sessionTileDelegate } from '@/store/session-states'
 import { usePortalShell } from '@/store/shell-variant'
 import { $transcriptTailBySessionId, transcriptTailState } from '@/store/transcript-tail'
 import { isAuxiliaryWindow } from '@/store/windows'
@@ -73,11 +76,21 @@ import { useComposerScopeMigration } from './hooks/use-composer-scope-migration'
 import { useConversationFileDrop } from './hooks/use-conversation-file-drop'
 import { shouldShowIntro } from './intro-visibility'
 import { useChatLanding, useClassicIntro, useComposerLanding } from './landing'
+import {
+  buildPrimarySlotView,
+  emptyPrimaryPoolState,
+  PrimaryComposerRuntimeBoundary,
+  type PrimarySlotRouteOwner,
+  PrimaryThreadLayer,
+  type PrimaryThreadSlotEntry,
+  reconcilePrimaryPool,
+  resolvePrimaryActiveSlot
+} from './primary-thread-pool'
 import { ResumeExhaustedOverlay } from './resume-exhausted-overlay'
 import { isRouteSessionMismatch, routeOwnerForPrimarySession } from './route-session-state'
 import { useRuntimeMessageRepository } from './runtime-repository'
 import { ScrollToBottomButton } from './scroll-to-bottom-button'
-import { useSessionView } from './session-view'
+import { SessionViewProvider, useSessionView } from './session-view'
 import { routedSessionIsLoading, threadLoadingState } from './thread-loading'
 import {
   backfillOlderTranscriptPage,
@@ -135,9 +148,42 @@ interface ChatRuntimeBoundaryProps {
   onThreadMessagesChange: (messages: readonly ThreadMessage[]) => void
   /** The owner the primary route names for the chat it mounts (absent: unknown). */
   routeOwner?: null | { connectionId: string; profile: string }
+  /** Skip mounting an inner FreePlanLimitProvider when an outer primary boundary owns it. */
+  skipFreePlanLimitProvider?: boolean
   /** Route points at an unloaded session — render empty until resume swaps in
    *  the new transcript, so the previous session's messages don't linger. */
   suppressMessages: boolean
+}
+
+function OwnedFreePlanLimitProvider({
+  busy,
+  children,
+  isHistorical,
+  messages,
+  onReload,
+  runtimeId,
+  storedId
+}: {
+  busy: boolean
+  children: React.ReactNode
+  isHistorical: boolean
+  messages: ChatMessage[]
+  onReload: (parentId: string | null) => Promise<void>
+  runtimeId: null | string
+  storedId: null | string
+}) {
+  const view = useSessionView()
+  const freeLimit = useFreePlanLimitOwner({
+    busy,
+    isHistorical,
+    messages,
+    reload: onReload,
+    sessionId: runtimeId,
+    storedId,
+    view
+  })
+
+  return <FreePlanLimitProvider value={freeLimit}>{children}</FreePlanLimitProvider>
 }
 
 const NO_MESSAGES: ChatMessage[] = []
@@ -201,6 +247,38 @@ function usePaintedMessages(
  * of re-rendering them by element identity and the stream's render cost stays
  * confined to the streaming message's own subtree.
  */
+function resolveConnectionId(connection: { connectionId?: string; mode?: string } | null | undefined): string {
+  return connection?.connectionId || (connection?.mode === 'local' ? 'local' : '')
+}
+
+function isSwappingToOtherProfile(gatewaySwapTarget: string | null | undefined, activeProfile: string): boolean {
+  return Boolean(gatewaySwapTarget && normalizeProfileKey(gatewaySwapTarget) !== normalizeProfileKey(activeProfile))
+}
+
+function buildActivePrimaryEntry(
+  canPoolActive: boolean,
+  selectedSessionId: null | string,
+  stableRouteOwner: PrimarySlotRouteOwner | undefined,
+  connectionId: string,
+  activeProfile: string,
+  scopeKey: string
+): PrimaryThreadSlotEntry | null {
+  if (!canPoolActive || !selectedSessionId) {
+    return null
+  }
+
+  const expectedOwner = stableRouteOwner ?? { connectionId: connectionId || 'local', profile: activeProfile }
+
+  return {
+    expectedOwner,
+    isAmbientOwner: !stableRouteOwner,
+    key: `${scopeKey}\0${expectedOwner.connectionId}\0${expectedOwner.profile}\0${selectedSessionId}`,
+    routeOwner: stableRouteOwner,
+    scopeKey,
+    storedSessionId: selectedSessionId
+  }
+}
+
 export function ChatRuntimeBoundary({
   busy,
   children,
@@ -209,6 +287,7 @@ export function ChatRuntimeBoundary({
   onReload,
   onThreadMessagesChange,
   routeOwner,
+  skipFreePlanLimitProvider = false,
   suppressMessages
 }: ChatRuntimeBoundaryProps) {
   const view = useSessionView()
@@ -216,7 +295,7 @@ export function ChatRuntimeBoundary({
   const storedId = useStore(view.$storedId)
   const connection = useStore($connection)
   const activeProfile = useStore($activeGatewayProfile)
-  const connectionId = connection?.connectionId || (connection?.mode === 'local' ? 'local' : '')
+  const connectionId = resolveConnectionId(connection)
 
   const hintedOwner = storedId
     ? getSessionOwnerHint(storedId, connectionId ? { connectionId, profile: activeProfile } : undefined)
@@ -381,13 +460,6 @@ export function ChatRuntimeBoundary({
   // still names older marks, so the entry point must stay live here too.
   const olderAvailable = history.page ? history.page.olderAvailable : windowed || restBackfillAvailable
   const isHistorical = Boolean(history.page)
-  const freeLimit = useFreePlanLimitOwner({
-    messages, busy, isHistorical,
-    sessionId: runtimeId,
-    storedId,
-    view,
-    reload: onReload
-  })
   const newerAvailable = history.page?.newerAvailable ?? false
   const { revealNewer, revealRow, returnToLatest } = history
   const historicalMessages = history.page?.messages
@@ -440,22 +512,440 @@ export function ChatRuntimeBoundary({
     onReload: isHistorical ? undefined : onReload
   })
 
+  const innerRuntime = (
+    <BranchTipProvider value={branchTip}>
+      <AssistantRuntimeProvider runtime={runtime}>{children}</AssistantRuntimeProvider>
+    </BranchTipProvider>
+  )
+
   return (
     <ComposerScopeProvider value={composerScope}>
       <TranscriptWindowProvider value={transcriptWindow}>
-        <FreePlanLimitProvider value={freeLimit}>
-          <BranchTipProvider value={branchTip}>
-            <AssistantRuntimeProvider runtime={runtime}>{children}</AssistantRuntimeProvider>
-          </BranchTipProvider>
-        </FreePlanLimitProvider>
+        {skipFreePlanLimitProvider ? (
+          innerRuntime
+        ) : (
+          <OwnedFreePlanLimitProvider
+            busy={busy}
+            isHistorical={isHistorical}
+            messages={messages}
+            onReload={onReload}
+            runtimeId={runtimeId}
+            storedId={storedId}
+          >
+            {innerRuntime}
+          </OwnedFreePlanLimitProvider>
+        )}
       </TranscriptWindowProvider>
     </ComposerScopeProvider>
+  )
+}
+
+interface PrimarySlotThreadProps {
+  entry: PrimaryThreadSlotEntry
+  gateway: HermesGateway | null
+  onBranchInNewChat?: (messageId: string, historyRowId?: null | number) => void
+  onCancel: () => Promise<void> | void
+  onDismissError?: (messageId: string) => void
+  onEdit: (message: AppendMessage) => Promise<void>
+  onReload: (parentId: string | null) => Promise<void>
+  onRestoreToMessage?: (messageId: string, target?: { text?: string; userOrdinal?: number | null }) => Promise<void>
+  onThreadMessagesChange: (messages: readonly ThreadMessage[]) => void
+  scrollProfile: string
+  showChatBar: boolean
+}
+
+const PrimarySlotThreadInner = memo(function PrimarySlotThreadInner({
+  entry,
+  gateway,
+  onBranchInNewChat,
+  onCancel,
+  onDismissError,
+  onEdit,
+  onReload,
+  onRestoreToMessage,
+  onThreadMessagesChange,
+  scrollProfile,
+  showChatBar
+}: PrimarySlotThreadProps) {
+  const view = useSessionView()
+  const slotRuntimeId = useStore(view.$runtimeId)
+  const slotBusy = useStore(view.$busy)
+  const slotAwaitingResponse = useStore(view.$awaitingResponse)
+  const slotCwd = useStore(view.$cwd)
+  const slotMessagesEmpty = useStore(view.$messagesEmpty)
+  const slotLastVisibleIsUser = useStore(view.$lastVisibleIsUser)
+  const slotKnownHistory = useStoreSelector($sessions, sessionRows =>
+    sessionRows.some(session => sessionMatchesStoredId(session, entry.storedSessionId) && sessionShouldHaveTranscript(session))
+  )
+
+  const slotLoadingSession = routedSessionIsLoading({
+    activeSessionId: slotRuntimeId,
+    knownHistory: slotKnownHistory,
+    messagesEmpty: slotMessagesEmpty,
+    resumeExhausted: false,
+    routeSessionMismatch: false,
+    routedSessionView: true
+  })
+  const slotThreadLoading = threadLoadingState(slotLoadingSession, slotBusy, slotAwaitingResponse, slotLastVisibleIsUser)
+
+  const haltSlotRun = useCallback(() => {
+    const queueKey = resolveComposerSessionKey(entry.storedSessionId, $sessions.get()) || view.$runtimeId.get()
+    parkQueuedPrompts(queueKey)
+
+    return onCancel()
+  }, [entry.storedSessionId, onCancel, view])
+
+  return (
+    <ChatRuntimeBoundary
+      busy={slotBusy}
+      onCancel={haltSlotRun}
+      onEdit={onEdit}
+      onReload={onReload}
+      onThreadMessagesChange={onThreadMessagesChange}
+      routeOwner={entry.routeOwner}
+      skipFreePlanLimitProvider
+      suppressMessages={false}
+    >
+      <Thread
+        clampToComposer={showChatBar}
+        cwd={slotCwd}
+        gateway={gateway}
+        loading={slotThreadLoading}
+        onBranchInNewChat={onBranchInNewChat}
+        onCancel={haltSlotRun}
+        onDismissError={onDismissError}
+        onRestoreToMessage={onRestoreToMessage}
+        onRetryFailedTurn={onReload}
+        scrollProfile={scrollProfile}
+        sessionId={slotRuntimeId}
+        sessionKey={entry.storedSessionId}
+      />
+      {showChatBar && <ScrollToBottomButton sessionId={slotRuntimeId} />}
+    </ChatRuntimeBoundary>
+  )
+})
+
+const PrimarySlotThread = memo(function PrimarySlotThread(props: PrimarySlotThreadProps) {
+  const { entry } = props
+  const slotView = useMemo(
+    () => buildPrimarySlotView(entry.storedSessionId, entry.expectedOwner, entry.isAmbientOwner),
+    [entry.expectedOwner, entry.isAmbientOwner, entry.storedSessionId]
+  )
+
+  return (
+    <SessionViewProvider value={slotView}>
+      <PrimarySlotThreadInner {...props} />
+    </SessionViewProvider>
+  )
+})
+
+interface PrimaryThreadPoolProps {
+  activeSessionId: null | string
+  busy: boolean
+  currentCwd: string
+  gateway: HermesGateway | null
+  haltRun: () => Promise<void> | void
+  intro: React.ComponentProps<typeof Thread>['intro']
+  onBranchInNewChat?: (messageId: string, historyRowId?: null | number) => void
+  onCancel: () => Promise<void> | void
+  onDismissError?: (messageId: string) => void
+  onEdit: (message: AppendMessage) => Promise<void>
+  onReload: (parentId: string | null) => Promise<void>
+  onRestoreToMessage?: (messageId: string, target?: { text?: string; userOrdinal?: number | null }) => Promise<void>
+  onThreadMessagesChange: (messages: readonly ThreadMessage[]) => void
+  resumeExhausted: boolean
+  routedRouteOwner?: PrimarySlotRouteOwner
+  routedSessionId: null | string
+  routeOwner?: PrimarySlotRouteOwner
+  routeSessionMismatch: boolean
+  scrollProfile: string
+  selectedSessionId: null | string
+  showChatBar: boolean
+  showIntro: boolean
+  threadKey: string
+  threadLoading: ReturnType<typeof threadLoadingState>
+}
+
+function PrimaryThreadPool({
+  activeSessionId,
+  busy,
+  currentCwd,
+  gateway,
+  haltRun,
+  intro,
+  onBranchInNewChat,
+  onCancel,
+  onDismissError,
+  onEdit,
+  onReload,
+  onRestoreToMessage,
+  onThreadMessagesChange,
+  resumeExhausted,
+  routedRouteOwner,
+  routedSessionId,
+  routeOwner,
+  routeSessionMismatch,
+  scrollProfile,
+  selectedSessionId,
+  showChatBar,
+  showIntro,
+  threadKey,
+  threadLoading
+}: PrimaryThreadPoolProps) {
+  const outerPaneVisible = usePaneVisible()
+  const outerLifecycle = usePaneLifecycle()
+  const connection = useStore($connection)
+  const activeProfile = useStore($activeGatewayProfile)
+  const gatewaySwapTarget = useStore($gatewaySwapTarget)
+  const removedSessionIds = useStore($removedSessionIds)
+  // Subscribe only to structural session-id membership so streaming token flushes
+  // inside `$sessionStates` never re-render this pool coordinator.
+  const tileIdsKey = useStoreSelector($sessionTiles, tiles => tiles.map(tile => tile.storedSessionId).join('\n'))
+  const warmStatesKey = useStoreSelector($sessionStates, states =>
+    Object.entries(states)
+      .map(([runtimeId, state]) => `${runtimeId}:${state?.storedSessionId ?? ''}`)
+      .join('\n')
+  )
+  void warmStatesKey
+
+  const connectionId = resolveConnectionId(connection)
+  // Scope key tracks only the committed (connection, profile) identity so a
+  // same-profile gateway re-ensure never wipes the warm primary thread pool.
+  const scopeKey = `${connectionId}\0${activeProfile}`
+  const canPoolScope = !resumeExhausted && !showIntro && !isSwappingToOtherProfile(gatewaySwapTarget, activeProfile)
+  const canPoolActive = Boolean(selectedSessionId && !routeSessionMismatch && canPoolScope)
+  const routeOwnerConnection = routeOwner?.connectionId ?? ''
+  const routeOwnerProfile = routeOwner?.profile ?? ''
+
+  const stableRouteOwner = useMemo(
+    () => (routeOwnerConnection || routeOwnerProfile ? { connectionId: routeOwnerConnection, profile: routeOwnerProfile } : undefined),
+    [routeOwnerConnection, routeOwnerProfile]
+  )
+
+  const activeEntry = useMemo<PrimaryThreadSlotEntry | null>(
+    () => buildActivePrimaryEntry(canPoolActive, selectedSessionId, stableRouteOwner, connectionId, activeProfile, scopeKey),
+    [activeProfile, canPoolActive, connectionId, scopeKey, selectedSessionId, stableRouteOwner]
+  )
+
+  const poolRef = useRef(emptyPrimaryPoolState())
+  const tileStoredIds = useMemo(() => new Set(tileIdsKey ? tileIdsKey.split('\n') : []), [tileIdsKey])
+  const sessionStates = $sessionStates.get()
+
+  const { activeEntry: effectiveActiveEntry, activeRuntimeMatchesActive } = resolvePrimaryActiveSlot({
+    activeEntry,
+    activeProfile,
+    canPoolScope,
+    connectionId,
+    removedSessionIds,
+    routedRouteOwner,
+    routedSessionId,
+    routeSessionMismatch,
+    scopeKey,
+    sessionStates,
+    slots: poolRef.current.slots,
+    tileStoredIds
+  })
+
+  poolRef.current = reconcilePrimaryPool(poolRef.current, {
+    activeEntry: effectiveActiveEntry,
+    activeRuntimeId: activeSessionId,
+    activeRuntimeMatchesActive,
+    removedSessionIds,
+    scopeKey,
+    sessionStates,
+    tileStoredIds
+  })
+
+  const activeSlotKey =
+    effectiveActiveEntry && poolRef.current.slots.some(slot => slot.key === effectiveActiveEntry.key)
+      ? effectiveActiveEntry.key
+      : null
+
+  return (
+    <>
+      {poolRef.current.slots.map(entry => (
+        <PrimaryThreadLayer
+          active={entry.key === activeSlotKey}
+          key={entry.key}
+          outerLifecycle={outerLifecycle}
+          outerPaneVisible={outerPaneVisible}
+        >
+          <PrimarySlotThread
+            entry={entry}
+            gateway={gateway}
+            onBranchInNewChat={onBranchInNewChat}
+            onCancel={onCancel}
+            onDismissError={onDismissError}
+            onEdit={onEdit}
+            onReload={onReload}
+            onRestoreToMessage={onRestoreToMessage}
+            onThreadMessagesChange={onThreadMessagesChange}
+            scrollProfile={scrollProfile}
+            showChatBar={showChatBar}
+          />
+        </PrimaryThreadLayer>
+      ))}
+      {activeSlotKey === null && (
+        <div className="relative z-0 size-full">
+          <ChatRuntimeBoundary
+            busy={busy}
+            onCancel={haltRun}
+            onEdit={onEdit}
+            onReload={onReload}
+            onThreadMessagesChange={onThreadMessagesChange}
+            routeOwner={stableRouteOwner}
+            skipFreePlanLimitProvider
+            suppressMessages={routeSessionMismatch}
+          >
+            <Thread
+              clampToComposer={showChatBar}
+              cwd={currentCwd}
+              gateway={gateway}
+              intro={intro}
+              loading={threadLoading}
+              onBranchInNewChat={onBranchInNewChat}
+              onCancel={haltRun}
+              onDismissError={onDismissError}
+              onRestoreToMessage={onRestoreToMessage}
+              onRetryFailedTurn={onReload}
+              scrollProfile={scrollProfile}
+              sessionId={activeSessionId}
+              sessionKey={threadKey}
+            />
+            {showChatBar && <ScrollToBottomButton sessionId={activeSessionId} />}
+          </ChatRuntimeBoundary>
+        </div>
+      )}
+    </>
   )
 }
 
 /** Vibe hearts are a classic-only flourish: the portal redesign never mounts the field. */
 function ClassicComposerHeartField() {
   return usePortalShell() ? null : <ComposerHeartField />
+}
+
+/** Isolate pane-visibility subscription into a leaf so tab switches never
+ *  re-render ChatViewContent or defeat AssistantRuntimeProvider's memo.
+ *  Owns its own hidden anchor span so the ref is attached before this
+ *  component's initial layout effect runs (a parent ref attaches after). */
+export function ZoneChatLandingSync({ landing }: { landing: boolean }) {
+  const paneVisible = usePaneVisible()
+  const anchorRef = useRef<HTMLSpanElement>(null)
+
+  useLayoutEffect(
+    () =>
+      paneVisible && landing
+        ? retainAncestorAttr(anchorRef.current?.closest<HTMLElement>('[data-tree-group]'), 'data-zone-chat-landing')
+        : undefined,
+    [landing, paneVisible]
+  )
+
+  return <span aria-hidden="true" className="hidden" ref={anchorRef} />
+}
+
+/** Isolate session-tile drag atoms into a leaf so drag state changes never
+ *  re-render ChatViewContent or defeat AssistantRuntimeProvider's memo. */
+function SurfaceChatDropOverlay({ dragKind }: { dragKind: ReturnType<typeof useConversationFileDrop>['dragKind'] }) {
+  const sessionDragging = useStore($sessionTileDragging)
+  const sessionEdgeHover = useStore($sessionTileEdgeHover)
+
+  return <ChatDropOverlay kind={dropOverlayKind(dragKind, sessionDragging, sessionEdgeHover)} />
+}
+
+/** Multi-pane dimming synced imperatively so focus/hover flips never re-render ChatViewContent. */
+function useChatSurfaceFocusSync(
+  surfaceRef: React.RefObject<HTMLDivElement | null>,
+  groupId: string | null | undefined,
+  selectedSessionId: null | string
+): void {
+  useLayoutEffect(() => {
+    const sync = () => {
+      const active = $focusedStoredSessionId.get() === selectedSessionId || $hoveredTreeGroup.get() === groupId
+      surfaceRef.current?.toggleAttribute('data-chat-unfocused', !active)
+    }
+
+    sync()
+    const offFocused = $focusedStoredSessionId.listen(sync)
+    const offHovered = $hoveredTreeGroup.listen(sync)
+
+    return () => {
+      offFocused()
+      offHovered()
+    }
+  }, [groupId, selectedSessionId, surfaceRef])
+}
+
+interface ChatSurfaceBodyProps extends PrimaryThreadPoolProps {
+  composerSurface: React.ReactNode
+  dropHandlers: ReturnType<typeof useConversationFileDrop>['dropHandlers']
+  introHoldsThread: boolean
+  threadOverlays: React.ReactNode
+  usePrimaryPool: boolean
+}
+
+function ChatSurfaceBody({
+  composerSurface,
+  dropHandlers,
+  introHoldsThread,
+  threadOverlays,
+  usePrimaryPool,
+  ...poolProps
+}: ChatSurfaceBodyProps) {
+  if (usePrimaryPool) {
+    return (
+      <PrimaryComposerRuntimeBoundary busy={poolProps.busy} onReload={poolProps.onReload} routeOwner={poolProps.routeOwner}>
+        <div
+          className="relative isolate min-h-0 max-w-full flex-1 overflow-hidden bg-(--ui-chat-surface-background) contain-[layout_paint]"
+          data-intro-holding={introHoldsThread ? '' : undefined}
+          data-slot="composer-bounds"
+          {...dropHandlers}
+        >
+          <PrimaryThreadPool {...poolProps} />
+          {threadOverlays}
+        </div>
+        {composerSurface}
+      </PrimaryComposerRuntimeBoundary>
+    )
+  }
+
+  return (
+    <ChatRuntimeBoundary
+      busy={poolProps.busy}
+      onCancel={poolProps.haltRun}
+      onEdit={poolProps.onEdit}
+      onReload={poolProps.onReload}
+      onThreadMessagesChange={poolProps.onThreadMessagesChange}
+      routeOwner={poolProps.routeOwner}
+      suppressMessages={poolProps.routeSessionMismatch}
+    >
+      <div
+        className="relative min-h-0 max-w-full flex-1 overflow-hidden bg-(--ui-chat-surface-background) contain-[layout_paint]"
+        data-intro-holding={introHoldsThread ? '' : undefined}
+        data-slot="composer-bounds"
+        {...dropHandlers}
+      >
+        <Thread
+          clampToComposer={poolProps.showChatBar}
+          cwd={poolProps.currentCwd}
+          gateway={poolProps.gateway}
+          intro={poolProps.intro}
+          loading={poolProps.threadLoading}
+          onBranchInNewChat={poolProps.onBranchInNewChat}
+          onCancel={poolProps.haltRun}
+          onDismissError={poolProps.onDismissError}
+          onRestoreToMessage={poolProps.onRestoreToMessage}
+          onRetryFailedTurn={poolProps.onReload}
+          scrollProfile={poolProps.scrollProfile}
+          sessionId={poolProps.activeSessionId}
+          sessionKey={poolProps.threadKey}
+        />
+        {poolProps.showChatBar && <ScrollToBottomButton sessionId={poolProps.activeSessionId} />}
+        {threadOverlays}
+      </div>
+      {composerSurface}
+    </ChatRuntimeBoundary>
+  )
 }
 
 // Memoized: the tile caller (session-tile.tsx) and the contrib surface re-render
@@ -517,15 +1007,11 @@ const ChatViewContent = memo(function ChatViewContent({
 
   const selectedSessionId = useStore(view.$storedId)
   const setupChat = useSetupChatView()
-  // Multi-pane dimming: only the focused surface paints at full strength, so
-  // two sessions side by side read as "this one, and that one over there".
-  // A selector, not a plain useStore — the focused id changes on click, and a
-  // boolean bails every other surface out of the re-render. Sole surface ⇒
-  // always focused (the atom falls back to the primary's selection), so a
-  // single-pane workspace never dims.
-  const surfaceFocused = useStoreSelector($focusedStoredSessionId, focused => focused === selectedSessionId)
+  const surfaceRef = useRef<HTMLDivElement>(null)
   const groupId = usePaneGroup()
-  const surfaceHovered = useStoreSelector($hoveredTreeGroup, hovered => hovered === groupId)
+
+  useChatSurfaceFocusSync(surfaceRef, groupId, selectedSessionId)
+
   // Dock anchor for a session drop onto this surface: the workspace pane for the
   // primary, this tile's pane id for a tile. Read by the session-drop bridge.
   const sessionAnchor = isPrimary ? 'workspace' : `session-tile:${selectedSessionId ?? ''}`
@@ -557,26 +1043,27 @@ const ChatViewContent = memo(function ChatViewContent({
   // derivations.
   const messagesEmpty = useStore(view.$messagesEmpty)
   const lastVisibleIsUser = useStore(view.$lastVisibleIsUser)
-  const sessions = useStore($sessions)
   const resumeExhaustedSessionId = useStore($resumeExhaustedSessionId)
 
   // Durable composer/queue scope (lineage root) so auto-compression tip rotation
-  // does not wipe an in-progress draft or orphan /queue entries. For the
-  // primary view, the route is authoritative over the store selection — the
-  // latter can be momentarily null/stale mid-switch, which used to leak into
-  // the composer's scope key (#59305). A tile has no route, so it always uses
-  // its own selection directly.
-  const queueSessionKey = useMemo(() => {
-    const effectiveSelectedSessionId = isPrimary
-      ? primaryRouteSelectedSessionId(location.pathname, selectedSessionId)
-      : selectedSessionId
+  // does not wipe an in-progress draft or orphan /queue entries. Select only the
+  // primitive key from `$sessions` so unrelated sidebar `last_active` pulses
+  // never re-render every mounted chat tab.
+  const effectiveSelectedSessionId = isPrimary
+    ? primaryRouteSelectedSessionId(location.pathname, selectedSessionId)
+    : selectedSessionId
 
-    return resolveComposerSessionKey(effectiveSelectedSessionId, sessions)
-  }, [isPrimary, location.pathname, selectedSessionId, sessions])
+  const queueSessionKey = useStoreSelector($sessions, sessionRows =>
+    resolveComposerSessionKey(effectiveSelectedSessionId, sessionRows)
+  )
+
+  const shouldMigrateScope = useStoreSelector($sessions, sessionRows =>
+    shouldMigrateComposerScope(selectedSessionId, queueSessionKey, sessionRows)
+  )
 
   // When the tip row arrives after compression, migrate any tip-keyed stash onto
   // the durable lineage key before the composer remounts onto that key.
-  useComposerScopeMigration(selectedSessionId, queueSessionKey, sessions)
+  useComposerScopeMigration(selectedSessionId, queueSessionKey, shouldMigrateScope)
 
   // Transcript-side stops (the streaming message's hover Stop, the runtime's
   // cancel) are explicit halts, same as the composer's Stop button: park any
@@ -597,14 +1084,16 @@ const ChatViewContent = memo(function ChatViewContent({
   // direct nav). Derived in render so the swap reads instantly: the same frame
   // the id changes we drop the old transcript and show the loader, instead of
   // waiting for the resume effect (which paints a frame later) to clear them.
-  const routeSessionMismatch = isPrimary
-    ? isRouteSessionMismatch(routedSessionId, selectedSessionId, sessions, {
-        activeRuntimeId: activeSessionId,
-        contextSwitching: Boolean(gatewaySwapTarget),
-        messagesEmpty,
-        transcriptStoredSessionId
-      })
-    : false
+  const routeSessionMismatch = useStoreSelector($sessions, sessionRows =>
+    isPrimary
+      ? isRouteSessionMismatch(routedSessionId, selectedSessionId, sessionRows, {
+          activeRuntimeId: activeSessionId,
+          contextSwitching: Boolean(gatewaySwapTarget),
+          messagesEmpty,
+          transcriptStoredSessionId
+        })
+      : false
+  )
 
   // The compact new-session pop-out skips the wordmark/tagline intro — it's a
   // scratch window, not the full-height empty state. The Appearance toggle
@@ -639,9 +1128,11 @@ const ChatViewContent = memo(function ChatViewContent({
   // session can't blank the current one.
   const resumeExhausted = isPrimary && isRoutedSessionView && resumeExhaustedSessionId === routedSessionId
 
-  const routedHasHistory = Boolean(
-    routedSessionId &&
-    sessions.some(session => sessionMatchesStoredId(session, routedSessionId) && sessionShouldHaveTranscript(session))
+  const routedHasHistory = useStoreSelector($sessions, sessionRows =>
+    Boolean(
+      routedSessionId &&
+      sessionRows.some(session => sessionMatchesStoredId(session, routedSessionId) && sessionShouldHaveTranscript(session))
+    )
   )
 
   const loadingSession = routedSessionIsLoading({
@@ -681,12 +1172,72 @@ const ChatViewContent = memo(function ChatViewContent({
     target: composerScope.target
   })
 
-  // Edges and tab strips own the drag visual. Subscribe to the derived booleans,
-  // not every pointer crossing in `$dropHint`: this renders the entire tile.
-  const sessionDragging = useStore($sessionTileDragging)
-  const sessionEdgeHover = useStore($sessionTileEdgeHover)
+  const composerOverlayBase = useMemo(
+    () => ({ busy, focused: false, landing: landing.centered, sessionId: activeSessionId }),
+    [activeSessionId, busy, landing.centered]
+  )
 
-  const overlayKind = dropOverlayKind(dragKind, sessionDragging, sessionEdgeHover)
+  const primaryRouteOwner = routeOwnerForPrimarySession(isPrimary, selectedSessionId, location)
+  const routedPrimaryOwner = routeOwnerForPrimarySession(isPrimary, routedSessionId, location)
+  const usePrimaryPool = isPrimary && !isAuxiliaryWindow()
+  const scrollProfile = modelOptionsProfile || activeGatewayProfile
+
+  const composerSurface = showChatBar && (
+    <FloatingComposerSurface
+      overlay={composerOverlayBase}
+      overlayFocusSessionId={selectedSessionId}
+      suppressOverlay={routeSessionMismatch}
+    >
+      <Suspense fallback={<ChatBarFallback />}>
+        <ChatBar
+          busy={busy}
+          cwd={currentCwd}
+          disabled={composerLanding.disabled}
+          focusKey={activeSessionId}
+          freshDraftKey={freshDraftKey}
+          gateway={gateway}
+          landing={composerLanding.around}
+          onAddContextRef={onAddContextRef}
+          onAddUrl={onAddUrl}
+          onAttachDroppedItems={onAttachDroppedItems}
+          onAttachImageBlob={onAttachImageBlob}
+          onAttachPastedText={onAttachPastedText}
+          onCancel={onCancel}
+          onChangeCwd={onChangeCwd}
+          onPasteClipboardImage={onPasteClipboardImage}
+          onPickFiles={onPickFiles}
+          onPickFilesOrPhotos={onPickFilesOrPhotos}
+          onPickFolders={onPickFolders}
+          onPickImages={onPickImages}
+          onRemoveAttachment={onRemoveAttachment}
+          onStartVoiceChat={onStartVoiceChat}
+          onSteer={onSteer}
+          onSteerHidden={onSteerHidden}
+          onSubmit={onSubmit}
+          onTranscribeAudio={onTranscribeAudio}
+          profile={scrollProfile}
+          queueSessionKey={queueSessionKey}
+          sessionId={activeSessionId}
+          sessionLoading={loadingSession}
+          state={chatBarState}
+        />
+      </Suspense>
+    </FloatingComposerSurface>
+  )
+
+  const threadOverlays = (
+    <>
+      {classicPrimary && <IntroCopy />}
+      <ChatDiscovery primary={isPrimary} routedSessionId={routedSessionId} />
+      {resumeExhausted && routedSessionId && (
+        <ResumeExhaustedOverlay onRetryResume={onRetryResume} sessionId={routedSessionId} />
+      )}
+      <ClassicComposerHeartField />
+      {/* A session drag hovering an EDGE hands the visual to the zone
+          target; the link overlay shows only for the center region. */}
+      <SurfaceChatDropOverlay dragKind={dragKind} />
+    </>
+  )
 
   return (
     <div
@@ -696,14 +1247,15 @@ const ChatViewContent = memo(function ChatViewContent({
       )}
       data-chat-landing={landing.centered}
       data-chat-surface=""
-      data-chat-unfocused={surfaceFocused || surfaceHovered ? undefined : ''}
       data-composer-surface-id={composerSurfaceId}
       data-composer-target={composerScope.target}
       data-guide-arrived={isPrimary && guideStarted ? '' : undefined}
       data-session-anchor={sessionAnchor}
       data-setup-chat={setupChat ? '' : undefined}
+      ref={surfaceRef}
     >
       <Backdrop />
+      <ZoneChatLandingSync landing={landing.centered} />
       <ChatIdentityChip />
       {/* Tiles get their chrome from the layout zone (chip strip); the modal
           prompt overlays stay active-session-scoped in the primary surface. */}
@@ -729,90 +1281,37 @@ const ChatViewContent = memo(function ChatViewContent({
           stalling to timeout. Sessionless prompts render in the window shell. */}
       <PromptOverlays sessionId={activeSessionId} />
 
-      <ChatRuntimeBoundary
+      <ChatSurfaceBody
+        activeSessionId={activeSessionId}
         busy={busy}
-        onCancel={haltRun}
+        composerSurface={composerSurface}
+        currentCwd={currentCwd}
+        dropHandlers={dropHandlers}
+        gateway={gateway}
+        haltRun={haltRun}
+        intro={landing.intro}
+        introHoldsThread={introHoldsThread}
+        onBranchInNewChat={onBranchInNewChat}
+        onCancel={onCancel}
+        onDismissError={onDismissError}
         onEdit={onEdit}
         onReload={onReload}
+        onRestoreToMessage={onRestoreToMessage}
         onThreadMessagesChange={onThreadMessagesChange}
-        routeOwner={routeOwnerForPrimarySession(isPrimary, selectedSessionId, location)}
-        suppressMessages={routeSessionMismatch}
-      >
-        <div
-          className="relative min-h-0 max-w-full flex-1 overflow-hidden bg-(--ui-chat-surface-background) contain-[layout_paint]"
-          data-intro-holding={introHoldsThread ? '' : undefined}
-          data-slot="composer-bounds"
-          {...dropHandlers}
-        >
-          <Thread
-            clampToComposer={showChatBar}
-            cwd={currentCwd}
-            gateway={gateway}
-            intro={landing.intro}
-            loading={threadLoading}
-            onBranchInNewChat={onBranchInNewChat}
-            onCancel={haltRun}
-            onDismissError={onDismissError}
-            onRestoreToMessage={onRestoreToMessage} onRetryFailedTurn={onReload}
-            scrollProfile={modelOptionsProfile || activeGatewayProfile}
-            sessionId={activeSessionId}
-            sessionKey={threadKey}
-          />
-          {classicPrimary && <IntroCopy />}
-          <ChatDiscovery primary={isPrimary} routedSessionId={routedSessionId} />
-          {resumeExhausted && routedSessionId && (
-            <ResumeExhaustedOverlay onRetryResume={onRetryResume} sessionId={routedSessionId} />
-          )}
-          {showChatBar && <ScrollToBottomButton sessionId={activeSessionId} />}
-          <ClassicComposerHeartField />
-          {/* A session drag hovering an EDGE hands the visual to the zone
-              target; the link overlay shows only for the center region. */}
-          <ChatDropOverlay kind={overlayKind} />
-        </div>
-        {/* Docked composers overlay their pane; the shared float escapes pane
-            clipping through a stable portal host without remounting its editor. */}
-        {showChatBar && (
-          <FloatingComposerSurface
-            overlay={{ busy, focused: surfaceFocused, landing: landing.centered, sessionId: activeSessionId }}
-            suppressOverlay={routeSessionMismatch}
-          >
-            <Suspense fallback={<ChatBarFallback />}>
-              <ChatBar
-                busy={busy}
-                cwd={currentCwd}
-                disabled={composerLanding.disabled}
-                focusKey={activeSessionId}
-                freshDraftKey={freshDraftKey}
-                gateway={gateway}
-                landing={composerLanding.around}
-                onAddContextRef={onAddContextRef}
-                onAddUrl={onAddUrl}
-                onAttachDroppedItems={onAttachDroppedItems}
-                onAttachImageBlob={onAttachImageBlob}
-                onAttachPastedText={onAttachPastedText}
-                onCancel={onCancel}
-                onChangeCwd={onChangeCwd}
-                onPasteClipboardImage={onPasteClipboardImage}
-                onPickFiles={onPickFiles}
-                onPickFilesOrPhotos={onPickFilesOrPhotos}
-                onPickFolders={onPickFolders}
-                onPickImages={onPickImages}
-                onRemoveAttachment={onRemoveAttachment}
-                onStartVoiceChat={onStartVoiceChat}
-                onSteer={onSteer}
-                onSteerHidden={onSteerHidden}
-                onSubmit={onSubmit}
-                onTranscribeAudio={onTranscribeAudio}
-                profile={modelOptionsProfile || activeGatewayProfile}
-                queueSessionKey={queueSessionKey}
-                sessionId={activeSessionId}
-                sessionLoading={loadingSession}
-                state={chatBarState}
-              />
-            </Suspense>
-          </FloatingComposerSurface>
-        )}
-      </ChatRuntimeBoundary>
+        resumeExhausted={resumeExhausted}
+        routedRouteOwner={routedPrimaryOwner}
+        routedSessionId={routedSessionId}
+        routeOwner={primaryRouteOwner}
+        routeSessionMismatch={routeSessionMismatch}
+        scrollProfile={scrollProfile}
+        selectedSessionId={selectedSessionId}
+        showChatBar={showChatBar}
+        showIntro={showIntro}
+        threadKey={threadKey}
+        threadLoading={threadLoading}
+        threadOverlays={threadOverlays}
+        usePrimaryPool={usePrimaryPool}
+      />
     </div>
   )
 })

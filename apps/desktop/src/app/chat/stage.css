@@ -37,7 +37,7 @@
    is the dock's only content, so a compact 12px floor anchors it near the window
    bottom without leaving the old 30px of dead space under it. */
 :root[data-shell='portal']
-  [data-slot='composer-dock'][data-redesigned-composer]:not([data-popped-out]):has([data-portal-composer]) {
+  [data-slot='composer-dock'][data-redesigned-composer][data-portal-composer-dock]:not([data-popped-out]) {
   --portal-composer-dock-floor: var(--portal-space-compact);
 }
 
