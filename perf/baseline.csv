@@ -1,0 +1,6 @@
+timestamp,label,status,workload,runs,wall_p50_ms,wall_cv_pct,p50_ms,p95_ms,p95_stdev_ms,p95_cv_pct,p99_ms,throughput_fps,cpu_script_ms,recalc_style_ms,layout_ms,peak_mem_mb,extra
+2026-12-14T03:48:14.089Z,baseline,baseline,wing_breeze_60f,5,1362.7,0.51,22.55,23.63,0.71,2.97,24.59,44.03,1366.57,0,0,126.33,"{""last_frame_hash"":""73ec57a4044932c8""}"
+2026-12-14T03:48:14.089Z,baseline,baseline,resize_drag,5,4623.9,1.44,85.4,95.3,2.29,2.4,104.5,12.98,107.72,4108.8,34.55,88.58,"{""slow_frames_33"":52,""recalc_style_count"":219,""layout_count"":64,""nodes"":11207}"
+2026-12-14T03:48:14.089Z,baseline,baseline,typing_under_load,5,1066.1,0.48,17.4,18.2,0.19,1.05,18.5,58.16,37.7,261.9,16.21,132.99,"{""slow_frames_16"":50,""recalc_style_count"":194,""layout_count"":68,""nodes"":13884}"
+2026-12-14T03:48:14.089Z,baseline,baseline,multitab_stream,5,3780.5,1.23,16.7,24.8,0.68,2.75,25.3,57.29,588.67,565.93,42.4,215.49,"{""slow_frames_33"":0,""longtasks_n"":0,""longtask_max_ms"":0,""reveal_p95_ms"":274.3,""reveal_max_ms"":274.3,""recalc_style_count"":423,""layout_count"":109,""nodes"":16703,""total_script_ms"":1531.59}"
+2026-12-14T03:48:14.089Z,baseline,baseline,cold_start,5,1407,5.25,1149,293,62.12,23.06,311,0,1149,0,0,0,"{""eager_js_kb"":4132.2,""total_boot_js_kb"":13055}"
