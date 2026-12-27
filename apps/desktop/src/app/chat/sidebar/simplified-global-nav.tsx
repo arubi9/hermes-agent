@@ -113,7 +113,7 @@ const CORE_RAIL_ICONS: Record<string, (props: { className?: string }) => ReactNo
  *  and short-viewport handles aligned without mutating :root inline style (which would force
  *  Blink to restyle thousands of transcript nodes per frame). */
 const RAIL_DRAG_TARGETS =
-  '[data-overlay-surface], [data-narrow-overlay], .portal-status-bar, .portal-panel-reveal, .portal-rail-popover'
+  '[data-overlay-surface], [data-narrow-overlay], [data-slot="portal-status-bar"], .portal-panel-reveal, .portal-rail-popover'
 
 const RAIL_DRAG_PROPS = [
   '--portal-rail-width',
