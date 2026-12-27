@@ -881,7 +881,7 @@ describe('the resize splitter and its one render tree (HADESK-326)', () => {
     rightOverlay.setAttribute('data-narrow-overlay', '')
     rightOverlay.setAttribute('data-narrow-overlay-side', 'right')
     const statusBar = doc.createElement('div')
-    statusBar.className = 'portal-status-bar'
+    statusBar.setAttribute('data-slot', 'portal-status-bar')
     doc.body.append(rightOverlay, statusBar)
 
     try {
