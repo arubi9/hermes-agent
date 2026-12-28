@@ -1198,6 +1198,22 @@ function normalizeDisplayMathForMarkdown(text: string): string {
 }
 
 function normalizeProseMath(text: string): string {
+  // Fast exit when prose carries no math delimiters or currency dollars.
+  // Covers every trigger handled by normalizeDisplayMathForMarkdown,
+  // normalizeMathDelimiters (\[, \(, [/math], [/inline], $$),
+  // splitHuggingDisplayMath ($$), escapeCjkProseDollars ($), and
+  // escapeCurrencyDollarsPreservingMath ($).
+  const hasMathSyntax =
+    text.includes('$$') ||
+    text.includes('\\(') ||
+    text.includes('\\[') ||
+    text.includes('[/math]') ||
+    text.includes('[/inline]')
+
+  if (!hasMathSyntax && !text.includes('$')) {
+    return text
+  }
+
   // remark-math requires multiline display delimiters on their own lines.
   // Normalize those locally before the dependency handles inline forms;
   // its compact `$$body$$` rewrite makes the first equation line metadata
@@ -1207,7 +1223,9 @@ function normalizeProseMath(text: string): string {
   // a source of the hugging form: a multi-line `\[…\]` comes out of it as
   // `$$\begin{aligned}…\end{aligned}$$`. Running afterwards catches both the
   // hugging math the model emitted and the hugging math the rewrite produced.
-  const normalized = splitHuggingDisplayMath(normalizeMathDelimiters(normalizeDisplayMathForMarkdown(text)))
+  const normalized = hasMathSyntax
+    ? splitHuggingDisplayMath(normalizeMathDelimiters(normalizeDisplayMathForMarkdown(text)))
+    : text
   const cjkEscaped = escapeCjkProseDollars(normalized)
 
   return escapeCurrencyDollarsPreservingMath(cjkEscaped)

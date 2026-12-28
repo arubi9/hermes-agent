@@ -59,6 +59,7 @@ import { responseMessageRole, ResponseMessages } from './response-group'
 import { transcriptIdentitySignature, TranscriptRowKeys, TranscriptRowKeysContext } from './row-keys'
 import { holdSessionSwitching } from './session-switching'
 import { TranscriptOpening } from './transcript-opening'
+import { hasTranscriptTextSelection } from './transcript-selection'
 import { resolveShowEarlierAction, useTranscriptWindow } from './transcript-window'
 import { useMessagesBelow } from './use-messages-below'
 import { usePrependMeasurementKeys } from './use-prepend-measurement-keys'
@@ -191,32 +192,6 @@ export const transcriptBackfillFrameCount = (
 // frame. Treat a subpixel remainder as achieved; larger gaps still follow new
 // streamed content normally.
 const SCROLL_TARGET_EPSILON_PX = 0.5
-
-// True while the user holds a non-collapsed text selection inside the
-// transcript. use-stick-to-bottom only pauses for a selection while the mouse
-// button is still down — a selection that persists after mouse-up must also
-// pin the viewport, or streaming growth yanks it out from under the user
-// (#115464). A collapsed caret (or a selection outside the transcript, e.g.
-// in the composer) never pins.
-export function hasTranscriptTextSelection(scrollElement?: Element | null): boolean {
-  if (typeof document === 'undefined') {
-    return false
-  }
-
-  const selection = document.getSelection()
-
-  if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
-    return false
-  }
-
-  if (!scrollElement) {
-    return true
-  }
-
-  const { anchorNode, focusNode } = selection
-
-  return Boolean((anchorNode && scrollElement.contains(anchorNode)) || (focusNode && scrollElement.contains(focusNode)))
-}
 
 export const resolveThreadScrollTarget: GetTargetScrollTop = (targetScrollTop, { scrollElement }) => {
   if (hasTranscriptTextSelection(scrollElement)) {

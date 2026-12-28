@@ -16,7 +16,9 @@
  */
 
 import type * as HermesSdk from '@hermes/plugin-sdk'
+import { host } from '@hermes/plugin-sdk'
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
+import { Profiler } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import * as sessionsApi from '@/api/sessions'
@@ -41,9 +43,9 @@ import { $unreadFinishedMarkers, markSessionUnreadFinished } from '@/store/sessi
 import { setPortalPreferred } from '@/store/shell-variant'
 
 import { BotRow, GroupRow } from './bot-row'
-import { $openBotChat } from './bot-state'
+import { $botChatFocused, $focusedBotOwner, $openBotChat, $pendingBotOpen, $selectedRosterKey } from './bot-state'
 import { openBotCanonicalChat } from './canonical-chat'
-import { $botMeta, $lastRoster, botMetaKey } from './data'
+import { $botAttention, $botMeta, $lastRoster, botMetaKey } from './data'
 import { $groupChats } from './group-chat'
 import { translateBotsIn } from './i18n-test-helper'
 import { deleteBot } from './profile-ops'
@@ -1496,4 +1498,122 @@ it('offers Disband for a Desktop-run group chat, matching its header action', as
   fireEvent.contextMenu(screen.getByRole('button', { name: /Local team,/ }))
   fireEvent.click(await screen.findByRole('menuitem', { name: 'Disband' }))
   expect(onDisband).toHaveBeenCalledExactlyOnceWith({ name: 'Local team', members })
+})
+
+describe('per-row subscription isolation', () => {
+  it('re-renders only affected bot rows when switching selection and opening state', () => {
+    const alpha: RosterRow = { connectionId: 'local', name: 'alpha' }
+    const beta: RosterRow = { connectionId: 'local', name: 'beta' }
+    const gamma: RosterRow = { connectionId: 'local', name: 'gamma' }
+    const counts = { alpha: 0, beta: 0, gamma: 0 }
+    const onRender = (id: string) => {
+      counts[id as keyof typeof counts] += 1
+    }
+
+    const prevSelected = $selectedRosterKey.get()
+    const prevPending = $pendingBotOpen.get()
+    const prevFocused = $botChatFocused.get()
+    const prevOwner = $focusedBotOwner.get()
+
+    try {
+      act(() => {
+        $botChatFocused.set(false)
+        $selectedRosterKey.set('local::alpha')
+        $pendingBotOpen.set(null)
+      })
+
+      render(
+        <>
+          {[alpha, beta, gamma].map(bot => (
+            <Profiler id={bot.name} key={bot.name} onRender={onRender}>
+              <BotRow bot={bot} onDelete={noop} onEdit={noop} onGroup={noop} onNewSection={noop} />
+            </Profiler>
+          ))}
+        </>
+      )
+
+      expect(counts.alpha).toBeGreaterThanOrEqual(1)
+      expect(counts.beta).toBeGreaterThanOrEqual(1)
+      expect(counts.gamma).toBeGreaterThanOrEqual(1)
+      counts.alpha = 0
+      counts.beta = 0
+      counts.gamma = 0
+
+      // Simulate the store flips of clicking beta while alpha is active.
+      act(() => {
+        $pendingBotOpen.set({ generation: 1, key: 'local::beta' })
+      })
+      expect(screen.getByRole('button', { name: /@beta/ }).getAttribute('aria-busy')).toBe('true')
+
+      act(() => {
+        $selectedRosterKey.set('local::beta')
+      })
+      act(() => {
+        $pendingBotOpen.set(null)
+      })
+      act(() => {
+        $botChatFocused.set(true)
+        if ('set' in $focusedBotOwner && typeof $focusedBotOwner.set === 'function') {
+          $focusedBotOwner.set({ authoritative: true, connectionId: 'local', profile: 'beta' })
+        }
+      })
+
+      expect(screen.getByRole('button', { name: /@beta/ }).getAttribute('aria-busy')).toBeNull()
+      expect(counts.alpha).toBeGreaterThanOrEqual(1)
+      expect(counts.beta).toBeGreaterThanOrEqual(2)
+      expect(counts.gamma).toBe(0)
+    } finally {
+      act(() => {
+        $selectedRosterKey.set(prevSelected)
+        $pendingBotOpen.set(prevPending)
+        $botChatFocused.set(prevFocused)
+        if ('set' in $focusedBotOwner && typeof $focusedBotOwner.set === 'function') {
+          $focusedBotOwner.set(prevOwner)
+        }
+      })
+    }
+  })
+
+  it('stops the worker pulse once the worker goes quiet, with no new props', () => {
+    vi.useFakeTimers()
+
+    try {
+      const now = Date.now() / 1000
+      const bot: RosterRow = { connectionId: 'local', name: 'alpha', worker_session: { id: 'w', last_active: now } } as RosterRow
+      const { container } = render(
+        <BotRow bot={bot} onDelete={noop} onEdit={noop} onGroup={noop} onNewSection={noop} />
+      )
+      const mood = () => container.querySelector('[data-hb-mood]')?.getAttribute('data-hb-mood')
+      expect(mood()).toBe('work')
+
+      act(() => {
+        vi.advanceTimersByTime(5 * 60_000)
+      })
+
+      expect(mood()).toBe('idle')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('shows a failure filed under a connection that became active after the row rendered', () => {
+    const connection = host.state.connectionId as unknown as { get: () => null | string; set: (id: null | string) => void }
+    const before = connection.get()
+    const attention = $botAttention.get()
+    const { container } = render(
+      <BotRow bot={{ name: 'alpha' }} onDelete={noop} onEdit={noop} onGroup={noop} onNewSection={noop} />
+    )
+    const clean = container.innerHTML
+
+    try {
+      act(() => connection.set('other'))
+      act(() => $botAttention.set({ 'other::alpha': { at: Date.now(), message: 'relay failed', reason: 'error' } }))
+      expect(container.innerHTML).not.toBe(clean)
+    } finally {
+      act(() => {
+        connection.set(before)
+        $botAttention.set(attention)
+      })
+    }
+  })
 })

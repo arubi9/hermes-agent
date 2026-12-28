@@ -692,22 +692,75 @@ function settlePose(svg: SVGSVGElement, mood: string, target: FacePose, t: numbe
   return pose
 }
 
+const faceRingCache = new Map<string, FacePoint[]>()
+
+function cachedFaceRing(shape: null | string | undefined): FacePoint[] {
+  const key = shape || 'circle'
+  let ring = faceRingCache.get(key)
+
+  if (!ring) {
+    ring = sampleFaceRing(key)
+
+    if (faceRingCache.size < 64) {
+      faceRingCache.set(key, ring)
+    }
+  }
+
+  return ring
+}
+
+interface FaceParts {
+  body: Element | null
+  dots: Element[]
+  el: NumericAttrNode | null
+  er: NumericAttrNode | null
+  hl: NumericAttrNode | null
+  hr: NumericAttrNode | null
+  open: Element | null
+  shut: Element | null
+}
+
+const facePartsCache = new WeakMap<SVGSVGElement, FaceParts>()
+
+function getFaceParts(svg: SVGSVGElement): FaceParts {
+  const cached = facePartsCache.get(svg)
+
+  if (
+    cached &&
+    (!cached.body || cached.body.isConnected) &&
+    (!cached.open || cached.open.isConnected) &&
+    (!cached.shut || cached.shut.isConnected)
+  ) {
+    return cached
+  }
+
+  const parts: FaceParts = {
+    body: svg.querySelector('[data-hb-body]'),
+    dots: Array.from(svg.querySelectorAll('[data-hb-dot]')),
+    el: svg.querySelector('[data-hb-el]'),
+    er: svg.querySelector('[data-hb-er]'),
+    hl: svg.querySelector('[data-hb-hl-l]'),
+    hr: svg.querySelector('[data-hb-hl-r]'),
+    open: svg.querySelector('[data-hb-open]'),
+    shut: svg.querySelector('[data-hb-shut]')
+  }
+
+  facePartsCache.set(svg, parts)
+
+  return parts
+}
+
 function paintMathFace(svg: SVGSVGElement, t: number) {
   const mood = svg.getAttribute('data-hb-mood') || 'idle'
   const shape = svg.getAttribute('data-hb-shape') || 'circle'
   const pose = settlePose(svg, mood, facePose(mood, t), t)
-  const body = svg.querySelector('[data-hb-body]')
-  const open = svg.querySelector('[data-hb-open]')
-  const shut = svg.querySelector('[data-hb-shut]')
-  const el: NumericAttrNode | null = svg.querySelector('[data-hb-el]')
-  const er: NumericAttrNode | null = svg.querySelector('[data-hb-er]')
-  const dots = svg.querySelectorAll('[data-hb-dot]')
+  const { body, dots, el, er, hl, hr, open, shut } = getFaceParts(svg)
 
   if (body) {
     if (shape === 'cloud') {
       body.setAttribute('d', 'M11 32 a7.5 7.5 0 0 1 -1 -14.9 A9.5 9.5 0 0 1 29 12.5 A7 7 0 0 1 30 32 Z')
     } else {
-      const ring = sampleFaceRing(shape).map(([x, y]) => projectFacePoint(x, y, pose.turn, pose.tilt, pose.roll))
+      const ring = cachedFaceRing(shape).map(([x, y]) => projectFacePoint(x, y, pose.turn, pose.tilt, pose.roll))
       body.setAttribute('d', ringToPath(ring))
     }
   }
@@ -729,9 +782,6 @@ function paintMathFace(svg: SVGSVGElement, t: number) {
   // Catchlights ride the pupils (upper-left offset) — without this they
   // stay at the circle-face position and drift outside e.g. the cloud's
   // lower-set eyes.
-  const hl: NumericAttrNode | null = svg.querySelector('[data-hb-hl-l]')
-  const hr: NumericAttrNode | null = svg.querySelector('[data-hb-hl-r]')
-
   if (hl) {
     hl.setAttribute('cx', eyeL - 0.6)
     hl.setAttribute('cy', eyeY - 0.7)
@@ -754,12 +804,53 @@ function paintMathFace(svg: SVGSVGElement, t: number) {
     shut.setAttribute('opacity', pose.blink ? '1' : '0')
   }
 
-  dots.forEach((dot, i) => {
+  for (let i = 0; i < dots.length; i++) {
     const o = i === 0 ? pose.d0 : i === 1 ? pose.d1 : pose.d2
-    dot.setAttribute('opacity', String(o))
-  })
+    dots[i].setAttribute('opacity', String(o))
+  }
+
   svg.style.transform = `rotate(${pose.tilt}deg)`
   svg.style.transformOrigin = '50% 70%'
+}
+
+function parentAcrossShadow(el: Element): Element | null {
+  if (el.parentElement) {
+    return el.parentElement
+  }
+
+  const root = el.getRootNode()
+
+  return root instanceof ShadowRoot ? root.host : null
+}
+
+function isFaceHiddenByPane(el: Element): boolean {
+  for (let cur: Element | null = el; cur; cur = parentAcrossShadow(cur)) {
+    if (cur.hasAttribute('data-pane-hidden') || cur.hasAttribute('hidden')) {
+      return true
+    }
+  }
+
+  return false
+}
+
+function isFaceHidden(el: Element): boolean {
+  if (!el.isConnected || isFaceHiddenByPane(el)) {
+    return true
+  }
+
+  if (typeof el.checkVisibility === 'function') {
+    return !el.checkVisibility({ visibilityProperty: true })
+  }
+
+  for (let cur: Element | null = el; cur; cur = parentAcrossShadow(cur)) {
+    const style = window.getComputedStyle(cur)
+
+    if (style.visibility === 'hidden' || style.visibility === 'collapse' || style.display === 'none') {
+      return true
+    }
+  }
+
+  return false
 }
 
 function walkMathFaces(root: Document | ShadowRoot | null, acc: SVGSVGElement[]): SVGSVGElement[] {
@@ -809,8 +900,89 @@ export function startFaceClock() {
   let faces: SVGSVGElement[] = []
   let lastScan = -Infinity
   // Fed from IntersectionObserver entries, whose `target` is a plain Element.
+  // IntersectionObserver ignores CSS `visibility: hidden` (keep-alive sidebar
+  // tabs), so intersecting faces are split into truly visible vs hidden, and
+  // the ancestors of hidden faces are watched so revealing a tab wakes the clock.
+  const intersectingFaces = new Set<Element>()
   const visibleFaces = new Set<Element>()
+  const hiddenFaces = new Set<Element>()
   const observedFaces = new Set<SVGSVGElement>()
+  const observedVisibilityAncestors = new Set<Element>()
+
+  const syncVisibilityObserver = () => {
+    if (!visibilityObserver) {
+      return
+    }
+
+    if (hiddenFaces.size === 0) {
+      if (observedVisibilityAncestors.size > 0) {
+        visibilityObserver.disconnect()
+        observedVisibilityAncestors.clear()
+      }
+
+      return
+    }
+
+    const needed = new Set<Element>()
+
+    for (const svg of hiddenFaces) {
+      for (let cur: Element | null = svg; cur; cur = parentAcrossShadow(cur)) {
+        needed.add(cur)
+      }
+    }
+
+    if (needed.size === observedVisibilityAncestors.size) {
+      let unchanged = true
+
+      for (const el of needed) {
+        if (!observedVisibilityAncestors.has(el)) {
+          unchanged = false
+          break
+        }
+      }
+
+      if (unchanged) {
+        return
+      }
+    }
+
+    visibilityObserver.disconnect()
+    observedVisibilityAncestors.clear()
+
+    for (const el of needed) {
+      // Every attribute: panes hide by class, style, `hidden`, `data-pane-hidden`
+      // and `data-route-covered`, and a missed one leaves the faces frozen.
+      visibilityObserver.observe(el, { attributes: true })
+      observedVisibilityAncestors.add(el)
+    }
+  }
+
+  const recheckHiddenFaces = () => {
+    let becameVisible = false
+
+    for (const svg of hiddenFaces) {
+      if (!svg.isConnected) {
+        hiddenFaces.delete(svg)
+        intersectingFaces.delete(svg)
+        continue
+      }
+
+      if (!isFaceHidden(svg)) {
+        hiddenFaces.delete(svg)
+        visibleFaces.add(svg)
+        becameVisible = true
+      }
+    }
+
+    syncVisibilityObserver()
+
+    if (becameVisible) {
+      window.__hbFaceClock?.wake()
+    }
+  }
+
+  const visibilityObserver =
+    typeof MutationObserver === 'function' ? new MutationObserver(recheckHiddenFaces) : null
 
   const observer =
     typeof IntersectionObserver === 'function'
@@ -819,12 +991,24 @@ export function startFaceClock() {
 
           for (const entry of entries) {
             if (entry.isIntersecting) {
-              visibleFaces.add(entry.target)
-              becameVisible = true
+              intersectingFaces.add(entry.target)
+
+              if (isFaceHidden(entry.target)) {
+                visibleFaces.delete(entry.target)
+                hiddenFaces.add(entry.target)
+              } else {
+                hiddenFaces.delete(entry.target)
+                visibleFaces.add(entry.target)
+                becameVisible = true
+              }
             } else {
+              intersectingFaces.delete(entry.target)
               visibleFaces.delete(entry.target)
+              hiddenFaces.delete(entry.target)
             }
           }
+
+          syncVisibilityObserver()
 
           // A parked clock (no visible faces) resumes when one scrolls in.
           if (becameVisible) {
@@ -835,31 +1019,56 @@ export function startFaceClock() {
 
   const scanFaces = () => {
     faces = walkMathFaces(document, [])
+    const currentFaces = new Set<Element>(faces)
 
-    if (!observer) {
-      return
+    if (observer) {
+      for (const svg of observedFaces) {
+        if (!currentFaces.has(svg)) {
+          observer.unobserve(svg)
+          observedFaces.delete(svg)
+          intersectingFaces.delete(svg)
+          visibleFaces.delete(svg)
+          hiddenFaces.delete(svg)
+        }
+      }
+
+      for (const svg of faces) {
+        if (!observedFaces.has(svg)) {
+          observedFaces.add(svg)
+          observer.observe(svg)
+        }
+      }
+    } else {
+      for (const svg of visibleFaces) {
+        if (!currentFaces.has(svg)) {
+          visibleFaces.delete(svg)
+        }
+      }
+
+      for (const svg of hiddenFaces) {
+        if (!currentFaces.has(svg)) {
+          hiddenFaces.delete(svg)
+        }
+      }
     }
 
-    const currentFaces = new Set(faces)
+    const candidates: Iterable<Element> = observer ? intersectingFaces : faces
 
-    for (const svg of observedFaces) {
-      if (!currentFaces.has(svg)) {
-        observer.unobserve(svg)
-        observedFaces.delete(svg)
+    for (const svg of candidates) {
+      if (isFaceHidden(svg)) {
         visibleFaces.delete(svg)
+        hiddenFaces.add(svg)
+      } else {
+        hiddenFaces.delete(svg)
+        visibleFaces.add(svg)
       }
     }
 
-    for (const svg of faces) {
-      if (!observedFaces.has(svg)) {
-        observedFaces.add(svg)
-        observer.observe(svg)
-      }
-    }
+    syncVisibilityObserver()
   }
 
   // Shared painting body for both scheduling paths: 1Hz document rescans,
-  // paint only visible faces (all cached faces when IO is unavailable).
+  // paint only truly visible faces (never ones inside visibility:hidden tabs).
   const paint = (now: number) => {
     if (now - lastScan > 1000) {
       scanFaces()
@@ -867,32 +1076,48 @@ export function startFaceClock() {
     }
 
     const t = (now - t0) / 1000
-    const facesToPaint = observer ? visibleFaces : faces
+    let hidAny = false
 
-    for (const svg of facesToPaint) {
-      if (svg.isConnected) {
-        // Both caches only ever hold nodes matched by `svg[data-hb-math]`.
-        paintMathFace(svg as SVGSVGElement, t)
+    for (const svg of visibleFaces) {
+      if (!svg.isConnected) {
+        visibleFaces.delete(svg)
+        continue
       }
+
+      if (isFaceHiddenByPane(svg)) {
+        visibleFaces.delete(svg)
+        hiddenFaces.add(svg)
+        hidAny = true
+        continue
+      }
+
+      // Both caches only ever hold nodes matched by `svg[data-hb-math]`.
+      paintMathFace(svg as SVGSVGElement, t)
+    }
+
+    if (hidAny) {
+      syncVisibilityObserver()
     }
   }
 
   // Nothing worth animating: no faces mounted (BotFace wakes us on the next
-  // mount) or none visible (the observer wakes us when one scrolls in).
-  // TODO(bot-mode-types): with faces mounted and IntersectionObserver absent
-  // this returns the null observer rather than false — `observer &&`
-  // short-circuits to the observer itself. createBudgetedLoop declares
-  // idleWhen as `() => boolean`; null is falsy so the loop keeps running as
-  // intended today. Hence the assertion at the idleWhen call below.
-  const idle = () => faces.length === 0 || (observer && visibleFaces.size === 0)
+  // mount) or none truly visible (observer / visibilityObserver wakes us).
+  const idle = () => faces.length === 0 || visibleFaces.size === 0
 
   const teardownCaches = () => {
     if (observer) {
       observer.disconnect()
     }
 
+    if (visibilityObserver) {
+      visibilityObserver.disconnect()
+    }
+
+    intersectingFaces.clear()
     visibleFaces.clear()
+    hiddenFaces.clear()
     observedFaces.clear()
+    observedVisibilityAncestors.clear()
     faces = []
     delete window.__hbFaceClock
   }

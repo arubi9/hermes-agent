@@ -113,7 +113,7 @@ export function hydrateRosterBot(bot: RosterRow, roster: readonly RosterRow[]): 
  *  at least every 60s while running (agent/session_activity.py), so a
  *  worker whose stamp is older than this is finished or stalled. Wider
  *  than ACTIVE_WINDOW_S to bridge one missed heartbeat. */
-const WORKER_ACTIVE_WINDOW_S = 150
+export const WORKER_ACTIVE_WINDOW_S = 150
 
 /** True while this bot's freshest kanban/tool worker looks alive. Workers
  *  never surface in conversation lists, so without this a profile grinding

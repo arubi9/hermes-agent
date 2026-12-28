@@ -6,7 +6,6 @@ import { threadJumpAnimation } from './jump-scroll'
 import {
   buildGroups,
   firstVisibleGroupIndex,
-  hasTranscriptTextSelection,
   HIDDEN_TRANSCRIPT_RENDER_BUDGET,
   LIVE_TAIL_MIN_GROUPS,
   LIVE_TAIL_PARTS,
@@ -21,6 +20,7 @@ import {
   transcriptPaneBudget
 } from './list'
 import { shouldAnchorBeforePrepend } from './prepend-anchor'
+import { hasTranscriptTextSelection } from './transcript-selection'
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -429,6 +429,54 @@ describe('hasTranscriptTextSelection', () => {
 
     expect(window.getSelection()!.isCollapsed).toBe(false)
     expect(hasTranscriptTextSelection(transcript)).toBe(false)
+  })
+
+  it('never reads selection.isCollapsed and caches behind selectionchange when supported', async () => {
+    const selection = document.getSelection()!
+    const isCollapsedSpy = vi.fn(() => false)
+    Object.defineProperty(selection, 'isCollapsed', { configurable: true, get: isCollapsedSpy })
+
+    try {
+      expect(hasTranscriptTextSelection(transcript)).toBe(false)
+      selectContents(transcript)
+      expect(hasTranscriptTextSelection(transcript)).toBe(true)
+      expect(isCollapsedSpy).not.toHaveBeenCalled()
+
+      // Simulate Chromium's `onselectionchange` support and verify repeated
+      // scroll/rAF reads hit the cache instead of polling `document.getSelection()`.
+      selection.removeAllRanges()
+      vi.resetModules()
+      Object.defineProperty(document, 'onselectionchange', { configurable: true, value: null, writable: true })
+      const { hasTranscriptTextSelection: cachedCheck } = await import('./transcript-selection')
+      const getSelectionSpy = vi.spyOn(document, 'getSelection')
+
+      expect(cachedCheck(transcript)).toBe(false)
+      expect(cachedCheck(transcript)).toBe(false)
+      expect(cachedCheck(transcript)).toBe(false)
+      expect(getSelectionSpy).toHaveBeenCalledTimes(1)
+
+      selectContents(transcript)
+      document.dispatchEvent(new Event('selectionchange'))
+      getSelectionSpy.mockClear()
+      expect(cachedCheck(transcript)).toBe(true)
+      expect(cachedCheck(transcript)).toBe(true)
+      expect(getSelectionSpy).toHaveBeenCalledTimes(1)
+
+      // Removing the selected content collapses the range with no event.
+      transcript.replaceChildren()
+      expect(cachedCheck(transcript)).toBe(false)
+
+      selection.removeAllRanges()
+      document.dispatchEvent(new Event('selectionchange'))
+      getSelectionSpy.mockClear()
+      expect(cachedCheck(transcript)).toBe(false)
+      expect(cachedCheck(transcript)).toBe(false)
+      expect(getSelectionSpy).toHaveBeenCalledTimes(1)
+      expect(isCollapsedSpy).not.toHaveBeenCalled()
+    } finally {
+      Reflect.deleteProperty(selection, 'isCollapsed')
+      Reflect.deleteProperty(document, 'onselectionchange')
+    }
   })
 })
 

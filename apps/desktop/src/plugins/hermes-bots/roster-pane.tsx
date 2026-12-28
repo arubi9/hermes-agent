@@ -1,5 +1,5 @@
 import { host, useI18n, useValue } from '@hermes/plugin-sdk'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { BotRow } from './bot-row'
 import {
@@ -424,6 +424,11 @@ export function BotsPane() {
         (gatewayUp ? '' : ' Waiting for the gateway to reconnect…')
       : null
 
+  const handleNewBotSection = useCallback(
+    (target: RosterRow) => setSectionDialog({ bot: target, mode: 'create' }),
+    []
+  )
+
   const groupChatMembers = groupChatName ? groupChatMemberBots(groupChatName, roster, allMeta) : []
 
   if (shouldRenderGroupChatInPane(groupChatName) && groupChatMembers.length) {
@@ -437,7 +442,7 @@ export function BotsPane() {
       onDelete={setDeleting}
       onEdit={setEditing}
       onGroup={setGrouping}
-      onNewSection={target => setSectionDialog({ bot: target, mode: 'create' })}
+      onNewSection={handleNewBotSection}
       showHandle={botNeedsHandleLabel(bot, roster, allMeta)}
     />
   )

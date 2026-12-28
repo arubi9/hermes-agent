@@ -241,4 +241,117 @@ describe('the SDK budgeted-loop path', () => {
     expect(calls.created).toBe(1)
     expect(calls.wake).toBeGreaterThanOrEqual(1)
   })
+
+  it('parks when faces are inside a visibility:hidden pane and wakes when revealed', async () => {
+    const { calls, captured } = captureLoop()
+    const { startFaceClock } = await loadClock()
+
+    const pane = document.createElement('div')
+    pane.setAttribute('data-pane-hidden', '')
+    pane.style.visibility = 'hidden'
+    document.body.append(pane)
+
+    const face = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    face.setAttribute('data-hb-math', '1')
+    pane.append(face)
+
+    startFaceClock()
+    captured.draw!(1000)
+
+    // IntersectionObserver reports intersecting even under visibility:hidden.
+    observer!.emit([{ isIntersecting: true, target: face }])
+    expect(captured.idleWhen!()).toBe(true)
+    expect(face.style.transform).toBe('')
+
+    const wakesBeforeReveal = calls.wake
+    pane.removeAttribute('data-pane-hidden')
+    pane.style.visibility = ''
+
+    // MutationObserver runs as a microtask — flush it and assert the clock woke.
+    await Promise.resolve()
+
+    expect(captured.idleWhen!()).toBe(false)
+    expect(calls.wake).toBeGreaterThan(wakesBeforeReveal)
+
+    captured.draw!(1200)
+    expect(face.style.transform).toContain('rotate(')
+  })
+
+  it('wakes when a page covering the workspace closes (data-route-covered)', async () => {
+    const { captured } = captureLoop()
+    const { startFaceClock } = await loadClock()
+    const pane = document.createElement('div')
+    pane.setAttribute('data-route-covered', '')
+    document.body.append(pane)
+    const face = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    face.setAttribute('data-hb-math', '1')
+    // The cover hides through a stylesheet, which jsdom does not apply.
+    face.checkVisibility = () => !pane.hasAttribute('data-route-covered')
+    pane.append(face)
+
+    startFaceClock()
+    captured.draw!(1000)
+    observer!.emit([{ isIntersecting: true, target: face }])
+    expect(captured.idleWhen!()).toBe(true)
+
+    pane.removeAttribute('data-route-covered')
+    await Promise.resolve()
+
+    expect(captured.idleWhen!()).toBe(false)
+  })
+
+  it('keeps shadow-root faces parked while a host ancestor is hidden and wakes on reveal', async () => {
+    const { calls, captured } = captureLoop()
+    const { startFaceClock } = await loadClock()
+
+    const pane = document.createElement('div')
+    pane.style.visibility = 'hidden'
+    const host = document.createElement('div')
+    const shadow = host.attachShadow({ mode: 'open' })
+    const face = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    face.setAttribute('data-hb-math', '1')
+    shadow.append(face)
+    pane.append(host)
+    document.body.append(pane)
+
+    startFaceClock()
+    captured.draw!(1000)
+    observer!.emit([{ isIntersecting: true, target: face }])
+
+    expect(captured.idleWhen!()).toBe(true)
+    expect(face.style.transform).toBe('')
+
+    const wakesBefore = calls.wake
+    pane.style.visibility = 'visible'
+    await Promise.resolve()
+
+    expect(captured.idleWhen!()).toBe(false)
+    expect(calls.wake).toBeGreaterThan(wakesBefore)
+
+    captured.draw!(1200)
+    expect(face.style.transform).toContain('rotate(')
+  })
+
+  it('caches per-svg face parts instead of re-querying on every painted frame', async () => {
+    const { captured } = captureLoop()
+    const { startFaceClock } = await loadClock()
+    const face = mountFace()
+    const body = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+    body.setAttribute('data-hb-body', '1')
+    face.append(body)
+
+    const querySpy = vi.spyOn(face, 'querySelector')
+
+    startFaceClock()
+    captured.draw!(1000)
+    observer!.emit([{ isIntersecting: true, target: face }])
+
+    captured.draw!(1100)
+    const callsAfterFirstPaint = querySpy.mock.calls.length
+    expect(callsAfterFirstPaint).toBeGreaterThan(0)
+
+    captured.draw!(1200)
+    captured.draw!(1300)
+    expect(querySpy.mock.calls.length).toBe(callsAfterFirstPaint)
+  })
 })

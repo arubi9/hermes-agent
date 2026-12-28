@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import type * as Streamdown from '@assistant-ui/react-streamdown'
+import { describe, expect, it, vi } from 'vitest'
 
 import { normalizeFilePreviewMath } from '@/lib/markdown-preprocess'
 
@@ -43,5 +44,41 @@ describe('normalizeFilePreviewMath', () => {
     const input = '<reasoning>keep me</reasoning>'
 
     expect(normalizeFilePreviewMath(input)).toBe(input)
+  })
+
+  it('skips normalizeMathDelimiters on plain prose while still rewriting every math trigger', async () => {
+    const normalizeMathDelimitersSpy = vi.fn()
+    vi.resetModules()
+    vi.doMock('@assistant-ui/react-streamdown', async importOriginal => {
+      const actual = await importOriginal<typeof Streamdown>()
+
+      return {
+        ...actual,
+        normalizeMathDelimiters: (text: string) => {
+          normalizeMathDelimitersSpy(text)
+
+          return actual.normalizeMathDelimiters(text)
+        }
+      }
+    })
+
+    try {
+      const { normalizeFilePreviewMath: freshNormalize } = await import('@/lib/markdown-preprocess')
+
+      expect(freshNormalize('Plain prose with **bold**, `code`, and no math at all.')).toBe(
+        'Plain prose with **bold**, `code`, and no math at all.'
+      )
+      expect(freshNormalize('Rent is $500 per month.')).toBe('Rent is \\$500 per month.')
+      expect(normalizeMathDelimitersSpy).not.toHaveBeenCalled()
+
+      expect(freshNormalize('Inline [/inline]x+1[/inline] tag.')).toBe('Inline $x+1$ tag.')
+      expect(freshNormalize('Display [/math]x^2[/math] tag.')).toBe('Display $$x^2$$ tag.')
+      expect(freshNormalize('Bracket \\[a + b\\] display.')).toBe('Bracket $$a + b$$ display.')
+      expect(freshNormalize('Inline \\(a + b\\) form.')).toBe('Inline $a + b$ form.')
+      expect(normalizeMathDelimitersSpy).toHaveBeenCalledTimes(4)
+    } finally {
+      vi.doUnmock('@assistant-ui/react-streamdown')
+      vi.resetModules()
+    }
   })
 })

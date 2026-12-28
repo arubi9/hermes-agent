@@ -7,6 +7,7 @@
  */
 
 import {
+  atom,
   cn,
   Codicon,
   ContextMenu,
@@ -29,6 +30,7 @@ import {
   useI18n,
   useValue
 } from '@hermes/plugin-sdk'
+import { memo, useCallback, useEffect, useReducer, useRef, useSyncExternalStore } from 'react'
 
 import { avatarColor, botAppearance, BotFace } from './avatar'
 import { isBackfilledFacePng } from './avatar-image'
@@ -60,7 +62,7 @@ import { $groupChats, $groupChatWorkspace } from './group-chat'
 import { botGroups, groupLastActivity } from './group-membership'
 import { toggleGroupChatPinned } from './group-pin'
 import { $activeGroupMemberKeys } from './group-presence'
-import { fallbackSelectionAfterHide, isBotHidden, isBotPinned } from './hidden-bots'
+import { fallbackSelectionAfterHide } from './hidden-bots'
 import { useBots } from './i18n'
 import { displayName, stripPreviewMarkdown } from './labels'
 import { duplicateBot } from './profile-ops'
@@ -73,9 +75,8 @@ import {
   A2A_PREFIX_RE,
   botCanonicalSessionId,
   botRowOwnsWorkspace,
-  botWorkingMood,
   previewKind,
-  useTurnBusy,
+  WORKER_ACTIVE_WINDOW_S,
   workerActiveAt
 } from './row-helpers'
 import { openBotScreen, toggleBotScreenAutoOpen } from './screen-open'
@@ -90,6 +91,50 @@ import {
   moveBotsToSection,
   moveGroupChatsToSection
 } from './user-sections'
+
+interface ListenableStore {
+  listen: (listener: () => void) => () => void
+}
+
+const $idleTurn = atom(false)
+const $noConnection = atom<null | string>(null)
+
+/** Subscribe to one or more stores and re-render only when the derived value
+ *  for this row changes (Object.is), instead of on every roster-wide flip. */
+function useDerivedValue<T>(stores: readonly ListenableStore[], select: () => T): T {
+  const storesRef = useRef(stores)
+  storesRef.current = stores
+
+  const subscribe = useCallback((onStoreChange: () => void) => {
+    const unsubs = storesRef.current.map(store => store.listen(onStoreChange))
+
+    return () => {
+      for (const unsub of unsubs) {
+        unsub()
+      }
+    }
+  }, [])
+
+  return useSyncExternalStore(subscribe, select, select)
+}
+
+/** This bot is answering: in a group turn, or as the focused owner of a busy turn. */
+function isBotThinking(bot: RosterRow, rosterKey: string, turnBusy: boolean, activeConnectionId: string): boolean {
+  if ($activeGroupMemberKeys.get().has(rosterKey)) {
+    return true
+  }
+
+  if (!turnBusy) {
+    return false
+  }
+
+  const owner = focusedRosterOwner($focusedBotOwner.get())
+  const botConnectionId = bot.connectionId || (bot.remoteSource ? '' : activeConnectionId)
+
+  return Boolean(
+    owner?.authoritative && owner.connectionId && owner.name === bot.name && owner.connectionId === botConnectionId
+  )
+}
 
 // ── bot row ──────────────────────────────────────────────────────────────────
 
@@ -128,42 +173,67 @@ function botChatPresentation(bot: RosterRow, available: boolean) {
   }
 }
 
-export function BotRow({ bot, onDelete, onEdit, onGroup, onNewSection, showHandle }: BotRowProps) {
+export const BotRow = memo(function BotRow({ bot, onDelete, onEdit, onGroup, onNewSection, showHandle }: BotRowProps) {
   const { t } = useI18n()
   const b = useBots()
-  const focusedOwner = focusedRosterOwner(useValue($focusedBotOwner))
-  const selectedRosterKey = useValue($selectedRosterKey)
-  const pendingOpenKey = useValue($pendingBotOpen)?.key
-  const isOpening = pendingOpenKey === botRosterKey(bot)
-  const botChatFocused = useValue($botChatFocused)
-  const activeGroup = useValue($groupChatWorkspace)
-  const allMeta = useValue($botMeta)
-  const meta = botRosterMeta(bot, allMeta)
-  const hidden = isBotHidden(bot, allMeta)
-  const pinned = isBotPinned(bot, allMeta)
+  // The worker pulse expires by the clock, and a memoized row no longer renders
+  // with the pane: render once more when the current pulse runs out.
+  const [, expirePulse] = useReducer((n: number) => n + 1, 0)
+  const workerSeenAt = bot.worker_session?.last_active || 0
+
+  useEffect(() => {
+    const left = (workerSeenAt + WORKER_ACTIVE_WINDOW_S) * 1000 - Date.now()
+
+    if (left <= 0) {
+      return
+    }
+
+    const timer = window.setTimeout(expirePulse, left + 50)
+
+    return () => window.clearTimeout(timer)
+  }, [workerSeenAt])
+
+  const rosterKey = botRosterKey(bot)
+  const selectionKey = botSelectionKey(bot)
+  const activeConnectionId = String(useValue(host.state.connectionId || $noConnection) || 'local').trim()
+  const busyStore = host.state.busy || $idleTurn
+
+  // Highlight follows the chat on screen (focused session's owner), not the
+  // gateway socket's home — a focused tab doesn't swap the socket, and on the
+  // old keying the wrong bot stayed highlighted while you read another's chat.
+  // A selected group chat suppresses every bot-row highlight: the group row
+  // owns the selection then (#88979).
+  // The highlight follows whoever owns the MAIN workspace. While a chat owns
+  // it, that chat's profile wins (a stale roster click must not key the
+  // highlight to a bot you are not reading). With no focused chat, the
+  // source-qualified selection is the owner — and it is the only rule that
+  // can highlight a remote row, which has no focusable local chat.
+  const isActive = useDerivedValue(
+    [$focusedBotOwner, $selectedRosterKey, $botChatFocused, $groupChatWorkspace],
+    () =>
+      botRowOwnsWorkspace(
+        bot,
+        $groupChatWorkspace.get(),
+        $botChatFocused.get(),
+        focusedRosterOwner($focusedBotOwner.get()),
+        $selectedRosterKey.get()
+      )
+  )
+  const isOpening = useDerivedValue([$pendingBotOpen], () => $pendingBotOpen.get()?.key === rosterKey)
+  const meta = useDerivedValue([$botMeta], () => botRosterMeta(bot, $botMeta.get()) ?? null)
+  const hidden = Boolean(meta?.hidden)
+  const pinned = Boolean(meta?.pinned)
+  const currentSectionId = useDerivedValue([$botMeta], () => botSectionId(bot, $botMeta.get()))
   const sourceStatus = botSourceStatus(bot)
   const groups = botGroups(meta)
   const { canonicalSessionId, ownerMarker, previewSession, remoteStatus } = botChatPresentation(
     bot,
     sourceStatus.available
   )
-  // Highlight follows the chat on screen (focused session's owner), not the
-  // gateway socket's home — a focused tab doesn't swap the socket, and on the
-  // old keying the wrong bot stayed highlighted while you read another's chat.
-  // A selected group chat suppresses every bot-row highlight: the group row
-  // owns the selection then (#88979).
-  const activeConnectionId = String(host.state.connectionId?.get?.() || 'local').trim()
-  // The highlight follows whoever owns the MAIN workspace. While a chat owns
-  // it, that chat's profile wins (a stale roster click must not key the
-  // highlight to a bot you are not reading). With no focused chat, the
-  // source-qualified selection is the owner — and it is the only rule that
-  // can highlight a remote row, which has no focusable local chat.
-  const isActive = botRowOwnsWorkspace(bot, activeGroup, botChatFocused, focusedOwner, selectedRosterKey)
 
   const { shape, color, image } = botAppearance(bot.name, meta)
   // Keep user photos/pets. Drop the 160px SVG backfill so the math face can move.
   const photo = Boolean(image && !isBackfilledFacePng(image))
-  const turnBusy = useTurnBusy()
   const activitySession = botActivitySession(bot)
   // A live kanban/tool worker gates only the pulse/mood (#90268). The age is
   // the last time the bot did ANYTHING — chat or delegated worker run — so a
@@ -173,21 +243,27 @@ export function BotRow({ bot, onDelete, onEdit, onGroup, onNewSection, showHandl
   const workerActive = workerActiveAt(bot)
   const rowAgeTs = Math.max(activitySession?.last_active || 0, bot.worker_session?.last_active || 0)
 
-  const groupKeys = useValue($activeGroupMemberKeys)
-  const botMood = botWorkingMood(bot, focusedOwner, turnBusy, activeConnectionId, Date.now(), groupKeys)
+  const thinking = useDerivedValue([$focusedBotOwner, busyStore, $activeGroupMemberKeys], () =>
+    isBotThinking(bot, rosterKey, busyStore.get(), activeConnectionId)
+  )
+  const botMood = thinking ? 'think' : workerActive ? 'work' : 'idle'
+
   // Needs-attention badge (#93091 item 3): background failures record under
   // the selection key (group turns) or the route key (relay deliveries) —
   // check both. Local/unannotated rows carry no connectionId, so their relay
   // failures live under `<activeConnectionId>::<name>` — resolve that shape
   // too or active-gateway bots never badge. Hidden bots keep their entry;
   // hiding is display-only.
-  const attentionByKey = useValue($botAttention)
+  const attention = useDerivedValue([$botAttention], () => {
+    const attentionByKey = $botAttention.get()
 
-  const attention =
-    attentionByKey[botSelectionKey(bot)] ||
-    attentionByKey[botRosterKey(bot)] ||
-    attentionByKey[`${bot?.connectionId || activeConnectionId}::${bot?.name || 'default'}`] ||
-    null
+    return (
+      attentionByKey[selectionKey] ||
+      attentionByKey[rosterKey] ||
+      attentionByKey[`${bot?.connectionId || activeConnectionId}::${bot?.name || 'default'}`] ||
+      null
+    )
+  })
 
   // WHO sent the last message (bot-to-bot DM vs human) — the full stored
   // history lives in the canonical chat, not inline.
@@ -242,10 +318,8 @@ export function BotRow({ bot, onDelete, onEdit, onGroup, onNewSection, showHandl
   // the click that opens the bot and the drag that files it are one element's
   // gestures. The drag carries the roster key under a private MIME type, so
   // only a section block can accept it.
-  const rosterKey = botRosterKey(bot)
   const sections = useValue($botSections)
-  const dragging = useValue($draggingBot) === rosterKey
-  const currentSectionId = botSectionId(bot, allMeta)
+  const dragging = useDerivedValue([$draggingBot], () => $draggingBot.get() === rosterKey)
 
   const row = (
     <RowButton
@@ -494,7 +568,7 @@ export function BotRow({ bot, onDelete, onEdit, onGroup, onNewSection, showHandl
       </ContextMenuContent>
     </ContextMenu>
   )
-}
+})
 
 /** One group chat as one quiet roster row. The room owns one visual identity;
  *  member details stay in its tooltip and workspace instead of competing
@@ -543,7 +617,7 @@ export function GroupRow({ active, group, members, needsYou, onOpen, onDisband, 
   // Same drag contract as a bot row, under the group's own key shape so a
   // drop zone can tell which kind landed without decoding roster keys.
   const dragKey = groupDragKey(group)
-  const dragging = useValue($draggingBot) === dragKey
+  const dragging = useDerivedValue([$draggingBot], () => $draggingBot.get() === dragKey)
 
   const row = (
     <RowButton
